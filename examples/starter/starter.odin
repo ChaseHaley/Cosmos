@@ -1,11 +1,16 @@
 // The Cosmos starter: one window with a 16:9 viewer that a renderer outside Cosmos draws into, as a video
-// player would, and a playhead marker over it, in the family's default theme. A right click opens a menu
+// player would, and a playhead marker over it, in the family's default theme for a light or dark system,
+// with a frame to match; both follow the system when it changes. A right click opens a menu
 // with a Playback speed submenu; Ctrl+O opens videos and Ctrl+S picks where to export, in the system
-// dialogs; a worker probes the chosen videos and hands its results back through an inbox. A lost graphics
-// device is made again. It imports nothing but the cosmos collection. Build it with
-// `odin build examples/starter -collection:cosmos=src`.
+// dialogs; a worker probes the chosen videos and hands its results back through an inbox. Every frame it
+// draws it describes to screen readers too: the viewer and the open menus, with the selected row focused,
+// and a screen reader's actions choose, open and select menu rows. It follows its display's DPI and keeps
+// drawing while the user drags or sizes its frame. A lost graphics device is made again. It imports nothing
+// but the cosmos collection. Build it with `odin build examples/starter -collection:cosmos=src`.
+// Settings opens a scrollable form for the export name, playback speed and playhead.
 package main
 
+import "base:runtime"
 import "core:log"
 import "core:math"
 import "core:strings"
@@ -20,6 +25,8 @@ import "cosmos:ui"
 import d3d "vendor:directx/d3d11"
 
 VIEWER_KEY :: render.IMAGE_KEY_TARGET | 1
+// The viewer's node in the window's accessibility tree.
+VIEWER_ACCESS :: platform.Access_Id(1)
 VIEWER_ASPECT :: f32(16.0 / 9.0)
 // Room around the viewer, in DIPs.
 MARGIN :: 24
@@ -39,7 +46,7 @@ Starter :: struct {
 	scale:         f32,
 	run:           host.Run,
 	clock:         host.Clock,
-	// The family's default theme as the widgets draw it.
+	// The family's default theme for the system's light or dark mode, as the widgets draw it.
 	theme:         ui.Theme,
 	fonts:         ^font.System,
 	cache:         glyphs.Cache,
@@ -52,6 +59,9 @@ Starter :: struct {
 	speed:         f32,
 	pointer:       [2]f32,
 	menu:          Context_Menu,
+	settings:      Settings_Form,
+	// What the last drawn frame showed, as screen readers learn it.
+	access:        ui.Access_Tree,
 	// The file dialog while it is open, and what it chooses.
 	pick:          ^platform.File_Pick,
 	pick_mode:     platform.File_Pick_Mode,
@@ -80,14 +90,21 @@ main :: proc() {
 	}
 }
 
+// The platform keeps a pointer to `s` for its modal size/move loop, so `s` must stay where it is until
+// starter_destroy.
 @(require_results)
 starter_init :: proc(s: ^Starter, driver: render.Driver) -> bool {
 	if platform.init(&s.desktop, "CosmosStarter") != .Primary {return false}
-	window, window_error := platform.window_create(&s.desktop, {title = "Cosmos starter", width = 1280, height = 720})
+	t := theme.default(platform.system_appearance(&s.desktop).dark)
+	window, window_error := platform.window_create(
+		&s.desktop,
+		{title = "Cosmos starter", width = 1280, height = 720, dark = !t.light},
+	)
 	if window_error != .None {return false}
 	s.window, s.driver, s.speed = window, driver, 1
+	s.theme = ui.theme_from(t, ui.HOVER_LIFT_DEFAULT, ui.HOVER_GLOSS_DEFAULT)
 	s.width, s.height, _ = platform.window_client_size(&s.desktop, window)
-	s.scale = f32(max(platform.window_dpi(&s.desktop, window), 96)) / 96
+	s.scale = starter_scale(platform.window_dpi(&s.desktop, window))
 	device_error: render.Error
 	s.device, device_error = render.device_create(driver)
 	if device_error != .None {return false}
@@ -98,9 +115,19 @@ starter_init :: proc(s: ^Starter, driver: render.Driver) -> bool {
 	if fonts_error != .None {return false}
 	glyphs.init(&s.cache, s.fonts, s.device)
 	if !ui.text_init(&s.text, s.fonts, &s.cache, TEXT_SIZE * s.scale) {return false}
-	s.theme = ui.theme_from(theme.default(), ui.HOVER_LIFT_DEFAULT, ui.HOVER_GLOSS_DEFAULT)
+	ui.access_init(&s.access)
 	s.list = render.draw_list_init()
 	menu_init(&s.menu)
+	if !settings_init(s) {starter_destroy(s); return false}
+	// Dragging or sizing the frame runs the system's modal loop inside poll_events, which then ticks the
+	// starter from a timer so the window keeps drawing; that tick polls the events the loop has queued.
+	modal_tick :: proc(user: rawptr) {
+		// Each tick frees its own temporary memory, which a long drag would pile up, and keeps what the
+		// iteration around the poll had already taken.
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+		starter_tick((^Starter)(user))
+	}
+	platform.set_modal_loop_callback(&s.desktop, modal_tick, s)
 	return probe_start(&s.probe, host.waker_platform(&s.desktop))
 }
 
@@ -113,6 +140,8 @@ starter_destroy :: proc(s: ^Starter) {
 	delete(s.videos)
 	delete(s.export)
 	menu_destroy(&s.menu)
+	settings_destroy(&s.settings)
+	ui.access_destroy(&s.access)
 	render.draw_list_destroy(&s.list)
 	if s.fonts != nil {
 		glyphs.destroy(&s.cache)
@@ -121,6 +150,11 @@ starter_destroy :: proc(s: ^Starter) {
 	host.surface_release(&s.surface)
 	if s.device != nil {render.device_destroy(s.device)}
 	_ = platform.destroy(&s.desktop)
+}
+
+// DIPs to pixels on a display of `dpi`; a DPI below 96, as an unknown one of 0, counts as 96.
+starter_scale :: proc(dpi: u32) -> f32 {
+	return f32(max(dpi, 96)) / 96
 }
 
 // One turn of the loop: OS events, the dialog, the probe's results and the menu's timers, then a frame.
@@ -136,14 +170,29 @@ starter_tick :: proc(s: ^Starter) {
 }
 
 starter_event :: proc(s: ^Starter, event: platform.Event) {
+	if settings_event(s, event) {return}
 	#partial switch e in event {
 	case platform.Close_Request_Event:
 		starter_quit(s)
 	case platform.Resize_Event:
 		s.width, s.height = e.width, e.height
+		settings_layout(s, reveal_focus = true)
 		sizing := platform.window_sizing(&s.desktop, s.window)
 		if host.surface_resize(&s.surface, s.device, max(s.width, 1), max(s.height, 1), sizing) == .Device_Lost {
 			starter_recover(s)
+		}
+	case platform.Dpi_Event:
+		if e.window != s.window {return}
+		s.scale = starter_scale(e.dpi)
+		ui.text_set_size(&s.text, TEXT_SIZE * s.scale)
+		// An open submenu hangs where the old scale placed it, so the menus close rather than drift.
+		menu_close(s)
+		settings_layout(s, reveal_focus = true)
+	case platform.Appearance_Event:
+		t := theme.default(e.appearance.dark)
+		s.theme = ui.theme_from(t, ui.HOVER_LIFT_DEFAULT, ui.HOVER_GLOSS_DEFAULT)
+		if platform.window_set_dark(&s.desktop, s.window, !t.light) != .None {
+			log.error("matching the frame to the theme failed")
 		}
 	case input.Mouse_Move_Event:
 		s.pointer = {f32(e.x), f32(e.y)}
@@ -159,9 +208,13 @@ starter_event :: proc(s: ^Starter, event: platform.Event) {
 			starter_open_videos(s)
 		case e.key == .S && .Control in e.modifiers:
 			starter_export(s)
-		case e.key == .Escape:
+		case e.key == .Escape && !e.repeat:
 			starter_quit(s)
 		}
+	case platform.Access_Invoke_Event:
+		if e.window == s.window {menu_access_invoke(s, e)}
+	case platform.Access_Focus_Event:
+		if e.window == s.window {menu_access_focus(s, e.id)}
 	}
 }
 
@@ -181,10 +234,12 @@ starter_open_videos :: proc(s: ^Starter) {
 starter_export :: proc(s: ^Starter) {
 	if s.pick != nil {return}
 	filters := EXPORT_FILTERS
+	name := ui.field_string(&s.settings.file_name)
+	if name == "" {name = DEFAULT_EXPORT_NAME}
 	options := platform.File_Pick_Options {
 		mode              = .Save,
 		filters           = filters[:],
-		file_name         = "clip.mp4",
+		file_name         = name,
 		default_extension = "mp4",
 	}
 	s.pick = platform.file_pick_start(&s.desktop, s.window, options)
@@ -271,7 +326,8 @@ pattern_color :: proc(frame: int) -> [4]f32 {
 }
 
 // Draws the next frame: the stand-in renderer fills the viewer's texture on the device's immediate
-// context, then the window draws the viewer, the marker over it and the menu over everything.
+// context, then the window draws the viewer, the marker over it and the menu over everything, and tells
+// screen readers what it drew.
 starter_frame :: proc(s: ^Starter) {
 	surface := host.surface_get(s.surface)
 	if surface == nil {return}
@@ -291,6 +347,7 @@ starter_frame :: proc(s: ^Starter) {
 	stand_in_render(s.device, s.viewer, pattern_color(int(s.position)))
 	s.position += s.speed
 	if !host.frame_build(&s.list, s.device, Starter_Build{s, viewer}, starter_build) {return}
+	starter_access(s, viewer)
 	#partial switch err := render.frame_render(s.device, surface, &s.list, s.theme.window); err {
 	case .None:
 		// The viewer moves every frame.
@@ -299,6 +356,24 @@ starter_frame :: proc(s: ^Starter) {
 		starter_recover(s)
 	case:
 		log.errorf("rendering a frame failed: %v", err)
+	}
+}
+
+// The frame's accessibility tree: the video and its context menu, or the open settings dialog.
+starter_access :: proc(s: ^Starter, viewer: render.Rect) {
+	ui.access_begin(&s.access)
+	if s.settings.scope == 0 {
+		ui.access_add(&s.access, {
+			id = VIEWER_ACCESS, role = .Image, name = "Video", bounds = ui.access_bounds(viewer),
+		})
+	}
+	focus := menu_access(s)
+	if !s.menu.shown {
+		ui.screen_access(&s.settings.screen, &s.access)
+		focus = ui.access_focused(s.settings.screen.focus)
+	}
+	if err := ui.access_commit(&s.access, &s.desktop, s.window, focus); err != .None {
+		log.errorf("describing the frame to screen readers failed: %v", err)
 	}
 }
 
@@ -316,9 +391,12 @@ starter_build :: proc(b: Starter_Build) {
 	if render.push_layer(&s.list, full) != .None {return}
 	if render.push_image(&s.list, {rect = viewer, uv = {0, 0, 1, 1}, key = VIEWER_KEY}) != .None {return}
 	// A later layer draws over the video, as timelines, markers and menus would.
-	if render.push_layer(&s.list, viewer) != .None {return}
-	if render.push_rect(&s.list, {rect = marker_rect(viewer, s.scale), color = s.theme.accent}) != .None {return}
+	if s.settings.show_playhead {
+		if render.push_layer(&s.list, viewer) != .None {return}
+		if render.push_rect(&s.list, {rect = marker_rect(viewer, s.scale), color = s.theme.accent}) != .None {return}
+	}
 	if render.push_layer(&s.list, full) != .None {return}
+	if settings_draw(s) != .Ok {return}
 	_ = menu_draw(s)
 }
 
