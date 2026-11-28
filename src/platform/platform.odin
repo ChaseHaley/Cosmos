@@ -247,7 +247,8 @@ Webview_Color_Scheme :: enum i32 {
 	Dark,
 }
 
-// A view's state; the strings and favicon bytes are borrowed from the view until its next poll.
+// A view's state; the strings, favicon bytes and capture pixels are borrowed from the view until its next
+// poll.
 Webview_Snapshot :: struct {
 	url:            string,
 	title:          string,
@@ -255,6 +256,11 @@ Webview_Snapshot :: struct {
 	// PNG bytes, empty when the page has none; favicon_serial changes whenever they do.
 	favicon:        []u8,
 	favicon_serial: u32,
+	// The last snapshot webview_capture asked for, premultiplied RGBA at capture_size; empty before the
+	// first. capture_serial changes with each new one.
+	capture:        []u8,
+	capture_size:   [2]i32,
+	capture_serial: u32,
 	note:           Webview_Note,
 	zoom:           f64,
 	// Matches found by the find session and the 1-based selected one (-1 for none).

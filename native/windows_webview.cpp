@@ -3,6 +3,7 @@
 #include <dxgi1_2.h>
 #include <dcomp.h>
 #include "WebView2.h"
+#include <wincodec.h>
 
 #include <algorithm>
 #include <atomic>
@@ -123,6 +124,7 @@ static Com_Ptr<T<Fn>> make_handler(Fn &&fn) {
     };
 
 DEFINE_WV2_HANDLER_1(Find_Started_Handler, ICoreWebView2FindStartCompletedHandler, HRESULT)
+DEFINE_WV2_HANDLER_1(Capture_Completed_Handler, ICoreWebView2CapturePreviewCompletedHandler, HRESULT)
 
 DEFINE_WV2_HANDLER_2(Env_Completed_Handler, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
                      HRESULT, ICoreWebView2Environment *)
@@ -357,6 +359,13 @@ struct Cosmos_Webview {
     std::string new_window_url_utf8;
     std::vector<uint8_t> favicon;
     uint32_t favicon_serial = 0;
+    // The last snapshot of the page, premultiplied RGBA at capture_width x capture_height, which
+    // capture_serial counts; capturing while a capture runs.
+    std::vector<uint8_t> capture;
+    int32_t capture_width = 0;
+    int32_t capture_height = 0;
+    uint32_t capture_serial = 0;
+    bool capturing = false;
     std::deque<Note> notes;
 
     void changed() {
@@ -516,6 +525,54 @@ static std::vector<uint8_t> read_stream(IStream *stream) {
         if (FAILED(hr) || hr == S_FALSE || got == 0) break;
     }
     return out;
+}
+
+// Decodes the JPEG in `stream` as premultiplied RGBA, shrunk to fit max_width x max_height when it is
+// larger, keeping its shape. WIC shrinks a JPEG while decoding it, so a full page decodes in a few
+// milliseconds. False leaves `out` empty.
+static bool decode_capture(IStream *stream, int32_t max_width, int32_t max_height, std::vector<uint8_t> &out,
+                           int32_t &width, int32_t &height) {
+    out.clear();
+    width = height = 0;
+    LARGE_INTEGER start{};
+    if (!stream || FAILED(stream->Seek(start, STREAM_SEEK_SET, nullptr))) return false;
+    Com_Ptr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(factory.put())))) return false;
+    Com_Ptr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand,
+                                                decoder.put()))) return false;
+    Com_Ptr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, frame.put()))) return false;
+    UINT source_w = 0, source_h = 0;
+    if (FAILED(frame->GetSize(&source_w, &source_h)) || source_w == 0 || source_h == 0) return false;
+    double fit = 1.0;
+    if (max_width > 0 && max_height > 0) {
+        fit = (std::min)(1.0, (std::min)(double(max_width) / source_w, double(max_height) / source_h));
+    }
+    UINT target_w = (std::max)(1u, UINT(source_w * fit + 0.5));
+    UINT target_h = (std::max)(1u, UINT(source_h * fit + 0.5));
+    Com_Ptr<IWICBitmapSource> source;
+    frame->QueryInterface(IID_PPV_ARGS(source.put()));
+    if (target_w != source_w || target_h != source_h) {
+        Com_Ptr<IWICBitmapScaler> scaler;
+        if (FAILED(factory->CreateBitmapScaler(scaler.put())) ||
+            FAILED(scaler->Initialize(frame.get(), target_w, target_h, WICBitmapInterpolationModeFant))) {
+            return false;
+        }
+        source.reset();
+        scaler->QueryInterface(IID_PPV_ARGS(source.put()));
+    }
+    Com_Ptr<IWICFormatConverter> converter;
+    if (!source || FAILED(factory->CreateFormatConverter(converter.put())) ||
+        FAILED(converter->Initialize(source.get(), GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone,
+                                     nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+    std::vector<uint8_t> pixels(size_t(target_w) * target_h * 4);
+    if (FAILED(converter->CopyPixels(nullptr, target_w * 4, UINT(pixels.size()), pixels.data()))) return false;
+    out = std::move(pixels);
+    width = int32_t(target_w);
+    height = int32_t(target_h);
+    return true;
 }
 
 static void request_favicon(Cosmos_Webview *v) {
@@ -975,6 +1032,10 @@ struct Cosmos_Webview_Snapshot {
     uint8_t focused;
     uint8_t dirty;
     uint8_t crashed;
+    const uint8_t *capture;
+    int32_t capture_width;
+    int32_t capture_height;
+    uint32_t capture_serial;
 };
 
 extern "C" {
@@ -1297,6 +1358,38 @@ void cosmos_webview_stop(void *raw) noexcept {
     if (v->webview) v->webview->Stop();
 }
 
+// Starts a snapshot of the page as it shows now, decoded as premultiplied RGBA no larger than
+// max_width x max_height; a later poll reports it under a new capture_serial. Asking while one runs, or
+// before the page is ready, does nothing.
+void cosmos_webview_capture(void *raw, int32_t max_width, int32_t max_height) noexcept {
+    if (!raw) return;
+    auto *v = static_cast<Cosmos_Webview *>(raw);
+    if (!v->webview || !v->ready || v->capturing) return;
+    Com_Ptr<IStream> stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.put()))) return;
+    v->capturing = true;
+    auto alive = v->alive;
+    // Moved into the handler, which make_handler would otherwise keep as a reference to this local.
+    auto done_handler = [v, alive, stream, max_width, max_height](HRESULT done) -> HRESULT {
+        if (!alive->load()) return S_OK;
+        v->capturing = false;
+        std::vector<uint8_t> pixels;
+        int32_t width = 0, height = 0;
+        if (SUCCEEDED(done) && decode_capture(stream.get(), max_width, max_height, pixels, width, height)) {
+            v->capture = std::move(pixels);
+            v->capture_width = width;
+            v->capture_height = height;
+            v->capture_serial += 1;
+            v->changed();
+        }
+        return S_OK;
+    };
+    HRESULT hr = v->webview->CapturePreview(
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, stream.get(),
+        make_handler<Capture_Completed_Handler>(std::move(done_handler)).get());
+    if (FAILED(hr)) v->capturing = false;
+}
+
 // Starts or restarts a find for `term`; an empty term ends the session. Edge's own find bar stays hidden:
 // the app's find bar shows the count from find_count and find_index.
 int cosmos_webview_find_start(void *raw, const wchar_t *term, int case_sensitive, int whole_word) noexcept {
@@ -1397,6 +1490,10 @@ void cosmos_webview_poll(void *raw, Cosmos_Webview_Snapshot *out) noexcept {
     out->focused = v->focused ? 1 : 0;
     out->dirty = v->state_dirty ? 1 : 0;
     out->crashed = v->crashed;
+    out->capture = v->capture.data();
+    out->capture_width = v->capture_width;
+    out->capture_height = v->capture_height;
+    out->capture_serial = v->capture_serial;
     v->state_dirty = false;
 }
 

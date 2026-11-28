@@ -82,6 +82,7 @@ when HEADLESS {
 	webview_go_forward :: proc(view: Webview) {}
 	webview_reload :: proc(view: Webview) {}
 	webview_stop :: proc(view: Webview) {}
+	webview_capture :: proc(view: Webview, max_width, max_height: i32) {}
 
 	webview_find_start :: proc(view: Webview, term: string, case_sensitive, whole_word: bool) -> bool {
 		return false

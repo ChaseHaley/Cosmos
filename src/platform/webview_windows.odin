@@ -13,6 +13,7 @@ when !HEADLESS {
 		"system:advapi32.lib",
 		"system:shell32.lib",
 		"system:user32.lib",
+		"system:windowscodecs.lib",
 	}
 
 	@(private = "file")
@@ -42,6 +43,10 @@ when !HEADLESS {
 		focused:            u8,
 		dirty:              u8,
 		crashed:            u8,
+		capture:            [^]u8,
+		capture_width:      i32,
+		capture_height:     i32,
+		capture_serial:     u32,
 	}
 
 	@(default_calling_convention = "c")
@@ -92,6 +97,7 @@ when !HEADLESS {
 		cosmos_webview_go_forward :: proc(view: rawptr) ---
 		cosmos_webview_reload :: proc(view: rawptr) ---
 		cosmos_webview_stop :: proc(view: rawptr) ---
+		cosmos_webview_capture :: proc(view: rawptr, max_width, max_height: i32) ---
 		cosmos_webview_find_start :: proc(view: rawptr, term: cstring16, case_sensitive, whole_word: i32) -> i32 ---
 		cosmos_webview_find_step :: proc(view: rawptr, backward: i32) ---
 		cosmos_webview_mouse :: proc(
@@ -304,6 +310,13 @@ when !HEADLESS {
 		if view != nil {cosmos_webview_stop(rawptr(view))}
 	}
 
+	// Asks for a snapshot of the page as it shows now, decoded as premultiplied RGBA no larger than
+	// max_width x max_height; a later poll reports it under a new capture_serial. Asking while one is
+	// running, or before the page is ready, does nothing.
+	webview_capture :: proc(view: Webview, max_width, max_height: i32) {
+		if view != nil {cosmos_webview_capture(rawptr(view), max_width, max_height)}
+	}
+
 	// Starts a find for `term`, or ends it when empty; false when the runtime has no find API.
 	webview_find_start :: proc(view: Webview, term: string, case_sensitive, whole_word: bool) -> bool {
 		if view == nil {return false}
@@ -350,14 +363,20 @@ when !HEADLESS {
 		text :: proc(bytes: [^]u8, count: i32) -> string {
 			return bytes != nil && count > 0 ? string(bytes[:count]) : ""
 		}
-		favicon: []u8
+		favicon, capture: []u8
 		if raw.favicon != nil && raw.favicon_len > 0 {favicon = raw.favicon[:raw.favicon_len]}
+		if raw.capture != nil && raw.capture_width > 0 && raw.capture_height > 0 {
+			capture = raw.capture[:raw.capture_width * raw.capture_height * 4]
+		}
 		return {
 			url            = text(raw.url, raw.url_len),
 			title          = text(raw.title, raw.title_len),
 			new_window_url = text(raw.new_window_url, raw.new_window_url_len),
 			favicon        = favicon,
 			favicon_serial = raw.favicon_serial,
+			capture        = capture,
+			capture_size   = {raw.capture_width, raw.capture_height},
+			capture_serial = raw.capture_serial,
 			note           = {
 				kind = Webview_Note_Kind(raw.note_kind),
 				detail = raw.note_detail,
