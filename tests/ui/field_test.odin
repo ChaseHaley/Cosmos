@@ -1,5 +1,6 @@
 package ui_test
 
+import "cosmos:font"
 import "cosmos:input"
 import "cosmos:ui"
 import "core:strings"
@@ -184,4 +185,132 @@ field_shift_click_extends_instead_of_selecting_a_word :: proc(t: ^testing.T) {
 	ui.field_release(&f)
 	ui.field_pointer(&f, url_at("github", 3), true, true, 2)
 	testing.expect_value(t, ui.field_selected_text(&f), "https://git")
+}
+
+// `start` must be the earliest caret stop, as the caret reaches them from the line's start, that fits
+// its text up to the caret in `available`: its own span fits and the stop before it does not.
+@(private = "file")
+expect_view_start :: proc(t: ^testing.T, f: ^ui.Text_Field, text: ^ui.Text, available: f32, start: int) {
+	value := ui.field_string(f)
+	previous, stop := -1, 0
+	for stop < start {
+		previous, stop = stop, ui.caret_stop_right(f, stop)
+	}
+	testing.expectf(t, stop == start, "start %d is not a caret stop", start)
+	if start < f.cursor {
+		fits := ui.text_width(text, value[start:f.cursor]) <= available
+		testing.expectf(t, fits, "start %d overflows", start)
+	}
+	if previous >= 0 {
+		late := ui.text_width(text, value[previous:f.cursor]) <= available
+		testing.expectf(t, !late, "start %d is late: the stop at %d fits too", start, previous)
+	}
+}
+
+@(test)
+field_view_starts_at_the_earliest_caret_stop_that_fits :: proc(t: ^testing.T) {
+	fonts, err := font.system_create()
+	if !testing.expect_value(t, err, font.Error.None) {return}
+	defer font.system_destroy(fonts)
+	text: ui.Text
+	if !testing.expect(t, ui.text_init(&text, fonts, nil, 16)) {return}
+	f: ui.Text_Field
+	defer delete(f.bytes)
+
+	// An atom is one stop: the view starts before it or after it, never inside.
+	ui.field_set(&f, `ab @"No vendor" cd`)
+	f.atoms = []ui.Field_Atom{{3, 15}}
+	tail := ui.text_width(&text, `@"No vendor" cd`)
+	widths := [?]f32{tail + 0.25, tail - 0.25, ui.text_width(&text, " cd") + 0.25, 0}
+	for available in widths {
+		expect_view_start(t, &f, &text, available, ui.field_view_start(&f, &text, available))
+	}
+	testing.expect_value(t, ui.field_view_start(&f, &text, tail + 0.25), 3)
+	testing.expect_value(t, ui.field_view_start(&f, &text, tail - 0.25), 15)
+	f.cursor, f.anchor = 15, 15
+	atom := ui.text_width(&text, `@"No vendor"`)
+	testing.expect_value(t, ui.field_view_start(&f, &text, atom - 0.25), 15)
+	f.atoms = nil
+
+	// A long line with the caret at its end shows only the text that fits before the caret.
+	ui.field_set(&f, strings.repeat("lorem ipsum ", 200, context.temp_allocator))
+	start := ui.field_view_start(&f, &text, 300)
+	testing.expect(t, start > 0)
+	expect_view_start(t, &f, &text, 300, start)
+	f.cursor, f.anchor = 600, 600
+	expect_view_start(t, &f, &text, 300, ui.field_view_start(&f, &text, 300))
+
+	// Too narrow for even the character before the caret, the view starts at the caret.
+	ui.field_set(&f, "héllo")
+	testing.expect_value(t, ui.field_view_start(&f, &text, 1), len("héllo"))
+	f.cursor, f.anchor = 3, 3
+	testing.expect_value(t, ui.field_view_start(&f, &text, 1), 3)
+	testing.expect_value(t, ui.field_view_start(&f, &text, 100), 0)
+}
+
+@(test)
+field_word_edits_and_drag_keep_combining_clusters_whole :: proc(t: ^testing.T) {
+	f: ui.Text_Field
+	defer delete(f.bytes)
+	ui.field_set(&f, "e\u0301x e\u0301y")
+	ui.field_pointer(&f, 0, true, false, 2)
+	testing.expect_value(t, ui.field_selected_text(&f), "e\u0301x")
+	ui.field_pointer(&f, 8, false, false)
+	testing.expect_value(t, ui.field_selected_text(&f), "e\u0301x e\u0301y")
+	ui.field_release(&f)
+	ui.field_key(&f, key({key = .Home}))
+	ui.field_key(&f, key({key = .Arrow_Right, modifiers = {.Control}}))
+	testing.expect_value(t, f.cursor, 5)
+	ui.field_key(&f, key({key = .Arrow_Left, modifiers = {.Control}}))
+	testing.expect_value(t, f.cursor, 0)
+	ui.field_key(&f, key({key = .Delete, modifiers = {.Control}}))
+	testing.expect_value(t, ui.field_string(&f), "e\u0301y")
+	ui.field_key(&f, key({key = .End}))
+	ui.field_key(&f, key({key = .Backspace, modifiers = {.Control}}))
+	testing.expect_value(t, ui.field_string(&f), "")
+}
+
+@(test)
+field_left_and_backspace_take_a_long_zwj_cluster_whole :: proc(t: ^testing.T) {
+	f: ui.Text_Field
+	defer delete(f.bytes)
+	// All thirteen women belong to one cluster, longer than the old 64-byte lookback.
+	cluster := "👩‍👩‍👩‍👩‍👩‍👩‍👩‍👩‍👩‍👩‍👩‍👩‍👩"
+	ui.field_set(&f, cluster)
+	ui.field_key(&f, key({key = .Arrow_Left}))
+	testing.expect_value(t, f.cursor, 0)
+	ui.field_key(&f, key({key = .Arrow_Right}))
+	testing.expect_value(t, f.cursor, len(cluster))
+	ui.field_key(&f, key({key = .Backspace}))
+	testing.expect_value(t, ui.field_string(&f), "")
+}
+
+@(test)
+field_scroll_never_starts_on_a_combining_mark :: proc(t: ^testing.T) {
+	fonts, err := font.system_create()
+	if !testing.expect_value(t, err, font.Error.None) {return}
+	defer font.system_destroy(fonts)
+	text: ui.Text
+	if !testing.expect(t, ui.text_init(&text, fonts, nil, 16)) {return}
+	f: ui.Text_Field
+	defer delete(f.bytes)
+	suffix := strings.repeat("x", 510, context.temp_allocator)
+	value, join_err := strings.concatenate({"e\u0301", suffix}, context.temp_allocator)
+	if !testing.expect(t, join_err == nil) {return}
+	ui.field_set(&f, value)
+	accent_and_suffix := ui.field_string(&f)[1:]
+	width := ui.text_width(&text, accent_and_suffix) + 0.25
+	testing.expect(t, width < ui.text_width(&text, ui.field_string(&f)))
+	testing.expect_value(t, ui.field_view_start(&f, &text, width), len("e\u0301"))
+}
+
+@(test)
+field_left_preserves_regional_indicator_pairs_and_crlf :: proc(t: ^testing.T) {
+	f: ui.Text_Field
+	defer delete(f.bytes)
+	ui.field_set(&f, "🇦🇧🇨🇩🇪\r\nx")
+	for at in ([?]int{len("🇦🇧🇨🇩🇪\r\n"), len("🇦🇧🇨🇩🇪"), len("🇦🇧🇨🇩"), len("🇦🇧"), 0}) {
+		ui.field_key(&f, key({key = .Arrow_Left}))
+		testing.expect_value(t, f.cursor, at)
+	}
 }

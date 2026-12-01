@@ -3,6 +3,7 @@ package ui
 import "cosmos:font"
 import "cosmos:glyphs"
 import "cosmos:render"
+import "base:runtime"
 import "core:log"
 import "core:math"
 import "core:slice"
@@ -94,16 +95,18 @@ baseline_caps :: proc(y, height: f32, t: ^Text) -> f32 {
 
 text_width :: proc(t: ^Text, s: string) -> f32 {
 	width: f32
-	for r in s {
-		if g, found := font.glyph_lookup(t.fonts, t.family, .Regular, r); found {
-			width += font.glyph_advance(t.fonts, g, t.size_px)
-		}
+	scratch: Shape_Scratch = ---
+	for from := 0; from < len(s); {
+		piece := shape_piece(t, s, from, &scratch)
+		for g in piece.glyphs {width += g.advance}
+		from = piece.end
 	}
 	return width
 }
 
-// Draws one line starting at the pen position on the baseline. Runes whose byte offsets appear in
-// `highlights` use `highlight`; text wider than `max_width` (when positive) ends in an ellipsis.
+// Draws one line starting at the pen position on the baseline, as the font shapes it. A glyph takes
+// `highlight` when the byte offset its cluster starts at appears in `highlights`; text wider than
+// `max_width` (when positive) ends in an ellipsis, cut between clusters.
 draw_text :: proc(
 	t: ^Text,
 	list: ^render.Draw_List,
@@ -115,32 +118,92 @@ draw_text :: proc(
 	highlight: render.Color = {},
 ) -> render.Build_Status {
 	limit := max_width > 0 ? max_width - text_width(t, ELLIPSIS) : max(f32)
-	clipped := max_width > 0 && text_width(t, s) > max_width
+	edge := max_width > 0 ? max_width : max(f32)
 	pen := x
 	next := 0
-	for r, offset in s {
-		g, found := font.glyph_lookup(t.fonts, t.family, .Regular, r)
-		if !found {
-			continue
+	// Clusters from the first one past `limit` are held back: the ellipsis takes their place if the text
+	// turns out wider than `max_width`. Measuring stops at the first cluster past it, so a long string
+	// is shaped no further than the piece that shows its end.
+	cut_glyph := -1
+	cut_pen: f32
+	scratch: Shape_Scratch = ---
+	piece: Shaped_Piece
+	for from := 0; from < len(s); from = piece.end {
+		piece = shape_piece(t, s, from, &scratch)
+		for i := 0; i < len(piece.glyphs); {
+			end, advance := cluster_glyphs(piece.glyphs, i)
+			if cut_glyph < 0 && pen + advance - x > limit {
+				cut_glyph, cut_pen = i, pen
+			}
+			if cut_glyph < 0 {
+				result := draw_shaped(
+					t, list, piece.glyphs[i:end], &pen, baseline, color, highlights, highlight, &next,
+				)
+				if result != .Ok {return result}
+			} else {
+				if pen + advance - x > edge {return draw_text(t, list, ELLIPSIS, cut_pen, baseline, color)}
+				pen += advance
+			}
+			i = end
 		}
-		advance := font.glyph_advance(t.fonts, g, t.size_px)
-		if clipped && pen + advance - x > limit {
-			break
-		}
-		c := color
-		for next < len(highlights) && highlights[next] < offset {
-			next += 1
-		}
-		if next < len(highlights) && highlights[next] == offset {
-			c = highlight
-		}
-		if result := draw_glyph(t, list, g, pen, baseline, c); result != .Ok {
+		if cut_glyph >= 0 {break}
+	}
+	if cut_glyph < 0 {return .Ok}
+	// Measure any later pieces separately so they cannot overwrite the held glyphs.
+	if piece.end < len(s) && text_tail_exceeds(t, s, piece.end, pen, x, edge) {
+		return draw_text(t, list, ELLIPSIS, cut_pen, baseline, color)
+	}
+	// The text fits after all, so draw the held clusters.
+	pen = cut_pen
+	rest := piece.glyphs[cut_glyph:]
+	for {
+		if result := draw_shaped(t, list, rest, &pen, baseline, color, highlights, highlight, &next);
+		   result != .Ok {
 			return result
 		}
-		pen += advance
+		if piece.end == len(s) {return .Ok}
+		piece = shape_piece(t, s, piece.end, &scratch)
+		rest = piece.glyphs
 	}
-	if clipped {
-		return draw_text(t, list, ELLIPSIS, pen, baseline, color)
+}
+
+@(private)
+text_tail_exceeds :: proc(t: ^Text, s: string, from: int, pen, x, edge: f32) -> bool {
+	scratch: Shape_Scratch = ---
+	pen, from := pen, from
+	for from < len(s) {
+		piece := shape_piece(t, s, from, &scratch)
+		for i := 0; i < len(piece.glyphs); {
+			end, advance := cluster_glyphs(piece.glyphs, i)
+			pen += advance
+			if pen - x > edge {return true}
+			i = end
+		}
+		from = piece.end
+	}
+	return false
+}
+
+// Draws shaped glyphs from the pen on the baseline and moves the pen on by their advances. `next` walks
+// the sorted `highlights` along with the glyphs' clusters.
+@(private)
+draw_shaped :: proc(
+	t: ^Text,
+	list: ^render.Draw_List,
+	glyphs: []font.Shaped_Glyph,
+	pen: ^f32,
+	baseline: f32,
+	color: render.Color,
+	highlights: []int,
+	highlight: render.Color,
+	next: ^int,
+) -> render.Build_Status {
+	for g in glyphs {
+		for next^ < len(highlights) && highlights[next^] < g.cluster {next^ += 1}
+		c := next^ < len(highlights) && highlights[next^] == g.cluster ? highlight : color
+		at := pen^ + g.offset.x
+		if result := draw_glyph(t, list, g.glyph, at, baseline - g.offset.y, c); result != .Ok {return result}
+		pen^ += g.advance
 	}
 	return .Ok
 }
@@ -162,57 +225,335 @@ draw_glyph :: proc(
 	return .Ok
 }
 
-// Splits `s` into lines no wider than `width`, breaking at spaces where possible.
+// A piece of a line as the font sets it: its glyphs in drawing order, each glyph's cluster the byte offset
+// in the line where its grapheme cluster starts, and the byte offsets where the piece's grapheme clusters
+// start. The piece ends at byte `end`.
+@(private)
+Shaped_Piece :: struct {
+	glyphs:    []font.Shaped_Glyph,
+	graphemes: []int,
+	end:       int,
+}
+
+@(private)
+Shape_Scratch :: struct {
+	runes:  [CLIP_BYTES]rune,
+	ids:    [CLIP_BYTES]int,
+	glyphs: [CLIP_BYTES]font.Shaped_Glyph,
+}
+
+// Shapes up to CLIP_BYTES from `from`, extending past it only to fit a single large grapheme.
+// Glyphs live in `scratch` until it is reused. A caller laying out carets can supply `starts`
+// for the grapheme byte offsets; drawing needs only the glyphs.
+@(private)
+shape_piece :: proc(
+	t: ^Text, s: string, from: int, scratch: ^Shape_Scratch, starts: []int = nil,
+) -> (piece: Shaped_Piece) {
+	piece.end = len(s)
+	runes, ids := scratch.runes[:], scratch.ids[:]
+	n, count, end := 0, 0, from
+	it := utf8.decode_grapheme_iterator_make(s[from:])
+	for cluster, g in utf8.decode_grapheme_iterate(&it) {
+		at := from + g.byte_index
+		stop := at + len(cluster)
+		if stop - from > CLIP_BYTES && end > from {break}
+		if len(cluster) > CLIP_BYTES {
+			need := utf8.rune_count_in_string(cluster)
+			if need > len(runes) {
+				rune_err, id_err: runtime.Allocator_Error
+				runes, rune_err = make([]rune, need, context.temp_allocator)
+				ids, id_err = make([]int, need, context.temp_allocator)
+				if rune_err != nil || id_err != nil {
+					log.error("ui: shaping text failed: out of memory")
+					return
+				}
+			}
+		}
+		if starts != nil {
+			starts[count] = at
+			count += 1
+		}
+		for r in cluster {
+			runes[n], ids[n] = r, at
+			n += 1
+		}
+		end = stop
+	}
+	piece.graphemes, piece.end = starts[:count], end
+	shaped := slice.into_dynamic(scratch.glyphs[:])
+	err := font.shape(t.fonts, t.family, .Regular, runes[:n], t.size_px, &shaped, ids[:n], kern = true)
+	if err == .Out_Of_Memory {
+		// The fixed output buffer cannot grow. A large grapheme or a font expanding the input
+		// into many more glyphs can spill; the completed shape is already in the font cache.
+		shaped = make([dynamic]font.Shaped_Glyph, context.temp_allocator)
+		err = font.shape(t.fonts, t.family, .Regular, runes[:n], t.size_px, &shaped, ids[:n], kern = true)
+	}
+	if err != .None {
+		log.errorf("ui: shaping text failed: %v", err)
+		return
+	}
+	for &g in shaped {
+		g.cluster, g.source_last = ids[g.cluster], ids[g.source_last]
+	}
+	piece.glyphs = shaped[:]
+	return
+}
+
+// The end of the glyphs from `i` on that share its cluster, and their advance together.
+@(private)
+cluster_glyphs :: proc(glyphs: []font.Shaped_Glyph, i: int) -> (end: int, advance: f32) {
+	end = i
+	for end < len(glyphs) && glyphs[end].cluster == glyphs[i].cluster {
+		advance += glyphs[end].advance
+		end += 1
+	}
+	return
+}
+
+// Advances the glyph cursor and returns how many graphemes share their advance.
+@(private)
+piece_cluster :: proc(piece: Shaped_Piece, at: int, glyph: ^int) -> (count: int, advance: f32) {
+	start := piece.graphemes[at]
+	count = 1
+	if glyph^ == len(piece.glyphs) || piece.glyphs[glyph^].cluster != start {
+		// Nothing in the source map reaches this grapheme, so it takes no room.
+		return
+	}
+	last := start
+	for glyph^ < len(piece.glyphs) && piece.glyphs[glyph^].cluster <= last {
+		g := piece.glyphs[glyph^]
+		last = max(last, g.source_last)
+		advance += g.advance
+		glyph^ += 1
+	}
+	for at + count < len(piece.graphemes) && piece.graphemes[at + count] <= last {count += 1}
+	return
+}
+
+// Where the caret stands along one line of text as draw_text sets it, in temp memory. `x[i]` is how far
+// from the line's start the caret stands before byte `i`, for every byte through the end of what was laid
+// out; it is -1 inside a grapheme cluster, where no caret stops. A ligature over several clusters shares
+// its advance evenly among them, as DirectWrite's own hit testing does.
+@(private)
+Text_Line :: struct {
+	x: []f32,
+}
+
+// Lays out `s` for its carets, shaped as draw_text shapes it. Given a `width`, it stops after the piece
+// that reaches past it, for a caller that never looks further right. Without memory it lays out nothing.
+@(private)
+text_line :: proc(t: ^Text, s: string, width := max(f32)) -> Text_Line {
+	x := make([dynamic]f32, 0, min(len(s), CLIP_BYTES) + 1, context.temp_allocator)
+	if _, err := line_fill(t, s, &x, 0, width); err != nil {
+		log.errorf("ui: laying out text failed: %v", err)
+		return {}
+	}
+	return {x[:]}
+}
+
+// Appends the caret positions of `s` laid out from `origin` to `x`, one per byte and one for its end, and
+// returns the pen where it stopped: the end of `s`, or the end of the piece that reaches past `width`.
+@(private, require_results)
+line_fill :: proc(
+	t: ^Text, s: string, x: ^[dynamic]f32, origin: f32, width := max(f32),
+) -> (pen: f32, err: runtime.Allocator_Error) {
+	base := len(x^)
+	pen = origin
+	from := 0
+	scratch: Shape_Scratch = ---
+	starts: [CLIP_BYTES]int = ---
+	for from < len(s) && pen - origin <= width {
+		piece := shape_piece(t, s, from, &scratch, starts[:])
+		resize(x, base + piece.end) or_return
+		slice.fill(x^[base + from:], -1)
+		x^[base + from] = pen
+		glyph := 0
+		for k := 0; k < len(piece.graphemes); {
+			n, advance := piece_cluster(piece, k, &glyph)
+			for j in 0 ..< n {x^[base + piece.graphemes[k + j]] = pen + advance * f32(j) / f32(n)}
+			pen += advance
+			k += n
+		}
+		from = piece.end
+	}
+	_, err = append(x, pen)
+	return
+}
+
+// The caret's x before byte `offset`: at the start of the cluster it falls in, and at the end of what
+// was laid out when past it.
+@(private)
+text_line_x :: proc(line: Text_Line, offset: int) -> f32 {
+	if len(line.x) == 0 {return 0}
+	i := clamp(offset, 0, len(line.x) - 1)
+	for i > 0 && line.x[i] < 0 {i -= 1}
+	return line.x[i]
+}
+
+// The first caret stop after `offset`, or the end of what was laid out.
+@(private)
+text_line_next :: proc(line: Text_Line, offset: int) -> int {
+	i := offset + 1
+	for i < len(line.x) - 1 && line.x[i] < 0 {i += 1}
+	return max(0, min(i, len(line.x) - 1))
+}
+
+// The last caret stop before `offset`, or the line's start.
+@(private)
+text_line_previous :: proc(line: Text_Line, offset: int) -> int {
+	i := min(offset, len(line.x)) - 1
+	for i > 0 && line.x[i] < 0 {i -= 1}
+	return max(i, 0)
+}
+
+// The caret stop nearest to `x`: a point on the left half of a cluster is before it.
+@(private)
+text_line_offset_at :: proc(line: Text_Line, x: f32) -> int {
+	at := 0
+	for at < len(line.x) - 1 {
+		next := text_line_next(line, at)
+		if x < (line.x[at] + line.x[next]) / 2 {return at}
+		at = next
+	}
+	return at
+}
+
+// Splits `s` into lines no wider than `width`, except lone graphemes and hanging trailing spaces.
 wrap :: proc(t: ^Text, s: string, width: f32, out: ^[dynamic]string) {
 	clear(out)
-	lines := Wrap_Lines{text = t, s = s, width = width, last_space = -1}
+	lines := Wrap_Lines{text = t, s = s, width = width}
 	for start, end in wrap_next(&lines) {append(out, s[start:end])}
 }
 
-// Walks the lines `wrap` splits a string into, without storing them. Start with `last_space = -1`.
+// Walks the lines `wrap` splits a string into, without storing them.
+// Initialize `text`, `s` and `width`; a zero `line_start` starts at the first byte.
 Wrap_Lines :: struct {
-	text:                            ^Text,
-	s:                               string,
-	width:                           f32,
-	offset, line_start, last_space:  int,
-	line_width, width_through_space: f32,
+	text:       ^Text,
+	s:          string,
+	width:      f32,
+	line_start: int,
 }
 
-// The next line's byte range; the space a line breaks at belongs to neither line.
+// A break space belongs to neither line. Other trailing spaces can hang past the width; only
+// a non-space grapheme makes the line break. Each line is shaped afresh from its own start.
 wrap_next :: proc(w: ^Wrap_Lines) -> (start, end: int, ok: bool) {
-	for w.offset < len(w.s) {
-		offset := w.offset
-		r, size := utf8.decode_rune_in_string(w.s[offset:])
-		w.offset += size
-		advance: f32
-		if g, found := font.glyph_lookup(w.text.fonts, w.text.family, .Regular, r); found {
-			advance = font.glyph_advance(w.text.fonts, g, w.text.size_px)
+	start = w.line_start
+	if start >= len(w.s) {return 0, 0, false}
+	scratch: Shape_Scratch = ---
+	starts: [CLIP_BYTES]int = ---
+	pen: f32
+	last_space := -1
+	for from := start; from < len(w.s); {
+		piece := shape_piece(w.text, w.s, from, &scratch, starts[:])
+		after := pen
+		for g in piece.glyphs {after += g.advance}
+		fit := len(piece.graphemes)
+		if after > w.width && fit > 0 {
+			fit = wrap_fit(w, piece, from, pen, after, &scratch)
 		}
-		broke := false
-		if w.line_width + advance > w.width && offset > w.line_start {
-			broke, start = true, w.line_start
-			if w.last_space > w.line_start {
-				end = w.last_space
-				w.line_start = w.last_space + 1
-				w.line_width -= w.width_through_space
-			} else {
-				end = offset
-				w.line_start, w.line_width = offset, 0
+		if fit == len(piece.graphemes) && piece.end == len(w.s) {break}
+		if space := wrap_space(w, piece, from, pen, fit, &scratch); space >= 0 {
+			last_space = space
+		}
+		if fit < len(piece.graphemes) {
+			end = piece.graphemes[fit]
+			w.line_start = end
+			if last_space >= 0 {
+				end, w.line_start = last_space, last_space + 1
 			}
-			w.last_space = -1
+			return start, end, true
 		}
-		w.line_width += advance
-		if r == ' ' {
-			w.last_space, w.width_through_space = offset, w.line_width
+		from, pen = piece.end, after
+	}
+	w.line_start = len(w.s)
+	return start, len(w.s), true
+}
+
+// Glyph advances in a full piece give an estimate of the break. Verify it without the following
+// text in the same piece: shaping can change at the new edge. All complete pieces to its left
+// already match the renderer, so only this bounded piece needs reshaping.
+@(private)
+wrap_fit :: proc(
+	w: ^Wrap_Lines, piece: Shaped_Piece, from: int, pen, after: f32, scratch: ^Shape_Scratch,
+) -> int {
+	count := len(piece.graphemes)
+	guess := -1
+	x, glyph := pen, 0
+	estimate: for i := 0; i < count; {
+		n, advance := piece_cluster(piece, i, &glyph)
+		for j in 0 ..< n {
+			at := i + j
+			if wrap_is_space(w.s, piece, at) {continue}
+			guess = at
+			if x + advance * f32(j + 1) / f32(n) > w.width {break estimate}
 		}
-		if broke {return start, end, true}
+		x += advance
+		i += n
 	}
-	if w.line_start < len(w.s) {
-		start, end = w.line_start, len(w.s)
-		w.line_start = len(w.s)
-		return start, end, true
+	if guess < 0 {return count}
+	if wrap_grapheme_fits(w, piece, from, pen, after, guess, scratch) {
+		for i in guess + 1 ..< count {
+			if !wrap_is_space(w.s, piece, i) && !wrap_grapheme_fits(w, piece, from, pen, after, i, scratch) {
+				return i
+			}
+		}
+		return count
 	}
-	return 0, 0, false
+	first_unfit := guess
+	for i := guess - 1; i >= 0; i -= 1 {
+		if wrap_is_space(w.s, piece, i) {continue}
+		if wrap_grapheme_fits(w, piece, from, pen, after, i, scratch) {break}
+		first_unfit = i
+	}
+	return first_unfit
+}
+
+@(private)
+wrap_grapheme_fits :: proc(
+	w: ^Wrap_Lines, piece: Shaped_Piece, from: int, pen, after: f32, i: int, scratch: ^Shape_Scratch,
+) -> bool {
+	if from == w.line_start && i == 0 {return true}
+	if i + 1 == len(piece.graphemes) {return after <= w.width}
+	return wrap_prefix_width(w, from, piece.graphemes[i + 1], pen, scratch) <= w.width
+}
+
+// The last usable word break among these graphemes. A different right edge can also make this
+// earlier prefix wider, so check the visible portion again, without its hanging spaces.
+@(private)
+wrap_space :: proc(
+	w: ^Wrap_Lines, piece: Shaped_Piece, from: int, pen: f32, fit: int, scratch: ^Shape_Scratch,
+) -> int {
+	for i := fit - 1; i >= 0; {
+		space := piece.graphemes[i]
+		if space <= w.line_start {break}
+		if !wrap_is_space(w.s, piece, i) {
+			i -= 1
+			continue
+		}
+		trim := i
+		for trim > 0 && wrap_is_space(w.s, piece, trim - 1) {trim -= 1}
+		if trim == 0 || (from == w.line_start && trim == 1) ||
+		   wrap_prefix_width(w, from, piece.graphemes[trim], pen, scratch) <= w.width {
+			return space
+		}
+		i = trim - 1
+	}
+	return -1
+}
+
+@(private)
+wrap_is_space :: proc(s: string, piece: Shaped_Piece, i: int) -> bool {
+	at := piece.graphemes[i]
+	end := i + 1 < len(piece.graphemes) ? piece.graphemes[i + 1] : piece.end
+	// A space a mark sits on is a cluster of its own, not a place to break.
+	return s[at] == ' ' && end == at + 1
+}
+
+@(private)
+wrap_prefix_width :: proc(w: ^Wrap_Lines, from, end: int, pen: f32, scratch: ^Shape_Scratch) -> f32 {
+	width := pen
+	for g in shape_piece(w.text, w.s[:end], from, scratch).glyphs {width += g.advance}
+	return width
 }
 
 draw_rect :: proc(list: ^render.Draw_List, instance: render.Rect_Instance) {
@@ -282,8 +623,8 @@ text_mono :: proc(t: ^Text, family: font.Family) -> Text {
 	return copy
 }
 
-// Draws one line that fades out over its last fifth when wider than `width`. Runes whose byte offsets
-// appear in `highlights` use `highlight`, as draw_text's do.
+// Draws one line that fades out over its last fifth when wider than `width`. Glyphs take `highlight` as
+// draw_text's do.
 draw_fading_text :: proc(
 	t: ^Text,
 	list: ^render.Draw_List,
@@ -295,24 +636,31 @@ draw_fading_text :: proc(
 	highlight: render.Color = {},
 ) -> render.Build_Status {
 	if width <= 0 {return .Ok}
-	pen := x
-	clipped := text_width(t, s) > width
+	pen, edge := x, x + width
+	first := len(list.glyphs)
 	next := 0
-	for r, offset in s {
-		if pen >= x + width {break}
-		g, found := font.glyph_lookup(t.fonts, t.family, .Regular, r)
-		if !found {continue}
-		start := len(list.glyphs)
-		c := color
-		for next < len(highlights) && highlights[next] < offset {next += 1}
-		if next < len(highlights) && highlights[next] == offset {c = highlight}
-		if result := draw_glyph(t, list, g, pen, baseline, c); result != .Ok {return result}
-		if clipped && len(list.glyphs) > start {
-			glyph := &list.glyphs[start]
-			glyph.flags |= render.GLYPH_FADE
-			glyph.fade_start, glyph.fade_end = x + width * 0.8, x + width
+	// Drawing stops at the first glyph past the edge, which also shows the text is wider than `width`.
+	clipped := false
+	scratch: Shape_Scratch = ---
+	drawing: for from := 0; from < len(s); {
+		piece := shape_piece(t, s, from, &scratch)
+		for i in 0 ..< len(piece.glyphs) {
+			if pen >= edge {
+				clipped = true
+				break drawing
+			}
+			result := draw_shaped(
+				t, list, piece.glyphs[i:i + 1], &pen, baseline, color, highlights, highlight, &next,
+			)
+			if result != .Ok {return result}
 		}
-		pen += font.glyph_advance(t.fonts, g, t.size_px)
+		from = piece.end
+	}
+	if clipped || pen > edge {
+		for &glyph in list.glyphs[first:] {
+			glyph.flags |= render.GLYPH_FADE
+			glyph.fade_start, glyph.fade_end = x + width * 0.8, edge
+		}
 	}
 	return .Ok
 }
@@ -417,7 +765,7 @@ draw_cluster_centered :: proc(
 	baseline := math.round(area.y + (area.height - m.ascent - m.descent) / 2 + m.ascent)
 	pen := area.x + (area.width - width * fit) / 2
 	for g in shaped {
-		entry, result := glyphs.glyph(t.cache, g.glyph, draw_size, true)
+		entry, result := glyphs.glyph(t.cache, g.glyph, draw_size, foreground = c.rgb)
 		if result != .Ok {return result}
 		if entry.size.x > 0 {
 			at := render.Rect {
@@ -440,7 +788,7 @@ draw_cluster_centered :: proc(
 // The baseline that centres one line of `t` in a row `height` tall starting at `y`.
 baseline_in :: proc(y, height: f32, t: ^Text) -> f32 {return y + (height - t.line_height) / 2 + t.ascent}
 
-// The most bytes of a title or path a row measures; see clip_bytes.
+// The most bytes of a title or path a row measures (see clip_bytes), and of a piece of text shaped at once.
 CLIP_BYTES :: 512
 
 // The start of `s` of at most `limit` bytes, cut on a rune boundary. Long titles and paths only ever show
