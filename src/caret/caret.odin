@@ -66,8 +66,8 @@ effects_active :: proc(e: Effects) -> bool {
 // straight across to the target. The tail drops a corner once it passes it.
 //
 // How a move goes is decided when it starts (motion_plan): a Slingshot's long move bends through
-// `control`, and a Teleport's long move jumps. Stardust keeps its dust in a ring the head fills as it
-// goes; the dust outlives the move that shed it.
+// `control`, and a Teleport's long move jumps. Stardust sheds its dust into a Dust_Ring its owner
+// keeps (dust_shed), where the dust outlives the move that shed it.
 Motion :: struct {
 	effects:                                  Effects,
 	target, head_from, tail_from, head, tail: render.Rect,
@@ -87,11 +87,8 @@ Motion :: struct {
 	control:                                  [2]f32,
 	// How far along its curve the head is, and was when last drawn.
 	along, drawn_along:                       f32,
-	// How far along its move the head has shed its dust, the part of a grain still owed, and the dust.
-	shed, owed:                               f32,
-	dust:                                     [DUST_MAX]Dust,
-	dust_next:                                int,
-	dust_serial:                              u32,
+	// How far along its move the head is, eased, and has shed its dust; the part of a grain still owed.
+	moved, shed, owed:                        f32,
 }
 
 // The most corners a path keeps; past it the oldest goes, and the tail cuts across it.
@@ -253,12 +250,13 @@ motion_place :: proc(m: ^Motion, t: f32) {
 	if !m.active {
 		m.head, m.tail = m.target, m.target
 		m.corner_count, m.passed = 0, 0
-		m.travelled, m.along = 1, 1
+		m.travelled, m.along, m.moved = 1, 1, 1
 		return
 	}
 	travel, length := motion_timing(m)
 	m.travelled = clamp(t * f32(length) / f32(max(travel, 1)), 0, 1)
 	head, tail := curves(m.effects, t, m.travelled)
+	m.moved = head
 	h := lerp(m.head_from, m.target, head)
 	if m.jump {
 		h = jump_head(m.target, t)
@@ -271,7 +269,6 @@ motion_place :: proc(m: ^Motion, t: f32) {
 	points: [PATH_MAX]render.Rect
 	n := motion_path(m, &points)
 	m.tail, m.passed = path_at(points[:n], tail)
-	if m.effects.preset == .Stardust {dust_shed(m, head)}
 }
 
 // The motion's whole path in `points`: where the tail set out, the corners, a curve's points and the

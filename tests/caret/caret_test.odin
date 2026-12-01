@@ -138,24 +138,28 @@ a_comet_band_follows_the_path_and_lingers_after_landing :: proc(t: ^testing.T) {
 	testing.expect(t, abs(glide.tail.x - glide.head.x) <= 0.5 && abs(glide.tail.y - glide.head.y) <= 0.5)
 }
 
-// Placing the same pose twice, as a frame built again does, sheds no more dust. Dust outlives the head's
-// move, and a long move never sheds more than the ring holds.
+// Shedding again at the same pose, as a frame built twice does, sheds no more dust. Dust outlives the
+// head's move, and a long move never sheds more than the ring holds.
 @(test)
 stardust_sheds_once_per_pose_and_outlives_the_move :: proc(t: ^testing.T) {
 	a, b := render.Rect{0, 0, 10, 20}, render.Rect{1000, 0, 10, 20}
 	e := caret.Effects{preset = .Stardust, duration = 100 * time.Millisecond, strength = 1, movement = true}
 	m := caret.Motion{effects = e, target = a, head = a, tail = a, drawn_head = a, drawn_tail = a}
+	ring: caret.Dust_Ring
 	m.now = time.tick_now()
 	caret.motion_retarget(&m, b)
 	caret.motion_place(&m, 0.05)
-	shed := m.dust_serial
+	caret.dust_shed(&ring, &m)
+	shed := ring.serial
 	testing.expect(t, shed > 0)
 	caret.motion_place(&m, 0.05)
-	testing.expect_value(t, m.dust_serial, shed)
+	caret.dust_shed(&ring, &m)
+	testing.expect_value(t, ring.serial, shed)
 	travel, length := caret.motion_timing(&m)
 	caret.motion_place(&m, f32(travel) / f32(length))
-	testing.expect(t, int(m.dust_serial) <= caret.DUST_MAX)
-	for grain in m.dust[:min(int(m.dust_serial), caret.DUST_MAX)] {
+	caret.dust_shed(&ring, &m)
+	testing.expect(t, int(ring.serial) <= caret.DUST_MAX)
+	for grain in ring.grains[:min(int(ring.serial), caret.DUST_MAX)] {
 		testing.expect(t, grain.at.x >= -10 && grain.at.x <= 1020 && grain.at.y >= -10 && grain.at.y <= 30)
 		testing.expect(t, grain.life > 0 && grain.life <= f32(time.duration_seconds(length - travel)) + 0.001)
 	}
@@ -163,12 +167,12 @@ stardust_sheds_once_per_pose_and_outlives_the_move :: proc(t: ^testing.T) {
 	defer render.draw_list_destroy(&list)
 	_ = render.push_layer(&list, {0, 0, 1100, 100})
 	m.now = time.tick_add(m.now, 50 * time.Millisecond)
-	caret.motion_body_draw(&list, &m, paint_of({1, 1, 1, 1}))
+	caret.motion_body_draw(&list, &m, paint_of({1, 1, 1, 1}), &ring)
 	testing.expect(t, len(list.rects) > 0)
 	render.draw_list_reset(&list)
 	_ = render.push_layer(&list, {0, 0, 1100, 100})
 	m.now = time.tick_add(m.now, length)
-	caret.motion_body_draw(&list, &m, paint_of({1, 1, 1, 1}))
+	caret.motion_body_draw(&list, &m, paint_of({1, 1, 1, 1}), &ring)
 	testing.expect_value(t, len(list.rects), 0)
 }
 

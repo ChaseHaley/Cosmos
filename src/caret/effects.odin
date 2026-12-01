@@ -79,6 +79,14 @@ Dust :: struct {
 	life:         f32,
 	seed:         u32,
 }
+// Where Stardust's grains live, newest overwriting oldest. Its owner keeps it outside the motions, so
+// one ring serves every caret of a window: only one moves at a time, and its dust stays where it was
+// shed when the caret goes to another surface.
+Dust_Ring :: struct {
+	grains: [DUST_MAX]Dust,
+	next:   int,
+	serial: u32,
+}
 DUST_MAX :: 48
 // Grains a pixel of the head's way sheds at full strength, for a cell DUST_CELL pixels tall; a move
 // sheds at most DUST_SHARE of the ring, spread along it, so a long one does not overwrite its own start.
@@ -89,11 +97,11 @@ DUST_CELL :: f32(20)
 @(private)
 DUST_SHARE :: f32(0.75)
 
-// Sheds the dust the head leaves between where it had got to on its move, `m.shed`, and `head`, both
-// fractions of the move. Placing a pose again sheds nothing more, so a frame built twice sheds once.
-@(private)
-dust_shed :: proc(m: ^Motion, head: f32) {
-	if head <= m.shed {return}
+// Sheds into `ring` the dust a Stardust head left on its move since it last shed. Call it after
+// motion_place. Shedding again at the same pose sheds nothing more, so a frame built twice sheds once.
+dust_shed :: proc(ring: ^Dust_Ring, m: ^Motion) {
+	if ring == nil || !m.active || m.effects.preset != .Stardust || m.moved <= m.shed {return}
+	head := m.moved
 	from, to := centre(m.head_from), centre(m.target)
 	step := to - from
 	distance := math.sqrt(step.x * step.x + step.y * step.y)
@@ -111,19 +119,19 @@ dust_shed :: proc(m: ^Motion, head: f32) {
 	}
 	life := f32(time.duration_seconds(linger(m.effects)))
 	for _ in 0 ..< min(count, DUST_MAX) {
-		m.dust_serial += 1
-		seed := m.dust_serial
+		ring.serial += 1
+		seed := ring.serial
 		box := lerp(m.head_from, m.target, m.shed + (head - m.shed) * unit(seed, 0))
 		angle := 2 * math.PI * unit(seed, 3)
 		drift := (6 + 24 * unit(seed, 4)) * scale
-		m.dust[m.dust_next] = {
+		ring.grains[ring.next] = {
 			at       = centre(box) + {(unit(seed, 1) - 0.5) * box.width, (unit(seed, 2) - 0.5) * box.height},
 			velocity = [2]f32{math.cos(angle), math.sin(angle)} * drift - step * speed * 0.04,
 			born     = m.now,
 			life     = life * (0.5 + 0.5 * unit(seed, 5)),
 			seed     = seed,
 		}
-		m.dust_next = (m.dust_next + 1) % DUST_MAX
+		ring.next = (ring.next + 1) % DUST_MAX
 	}
 	m.shed = head
 }
@@ -149,8 +157,9 @@ second_phase :: proc(now: time.Tick) -> f32 {
 }
 
 // Draws what follows the moving cursor, under the text, in `p`'s shape and colours: a smear, trail or
-// band along the path it took, its dust, its ions or its beam. Callers draw the head over it, at m.head.
-motion_body_draw :: proc(list: ^render.Draw_List, m: ^Motion, p: Paint) {
+// band along the path it took, the dust in `dust`, its ions or its beam. Callers draw the head over it,
+// at m.head.
+motion_body_draw :: proc(list: ^render.Draw_List, m: ^Motion, p: Paint, dust: ^Dust_Ring = nil) {
 	if !m.active || list.error != .None {return}
 	colors := trail_colors(p)
 	switch m.effects.preset {
@@ -164,7 +173,7 @@ motion_body_draw :: proc(list: ^render.Draw_List, m: ^Motion, p: Paint) {
 	case .Comet:
 		comet_draw(list, m, p, colors)
 	case .Stardust:
-		dust_draw(list, m, p, colors)
+		if dust != nil {dust_draw(list, m, p, colors, dust)}
 	case .Slingshot:
 		slingshot_draw(list, m, p, colors)
 	case .Teleport:
@@ -459,9 +468,11 @@ ion_draw :: proc(list: ^render.Draw_List, m: ^Motion, p: Paint, colors: [3]rende
 // Each grain drifts off, slowing, and twinkles as it fades. A few are four-pointed sparkles. Half are
 // in the first trail colour and a quarter in each of the others.
 @(private)
-dust_draw :: proc(list: ^render.Draw_List, m: ^Motion, p: Paint, colors: [3]render.Color) {
+dust_draw :: proc(
+	list: ^render.Draw_List, m: ^Motion, p: Paint, colors: [3]render.Color, ring: ^Dust_Ring,
+) {
 	stroke := max(p.stroke, 1)
-	for grain in m.dust {
+	for grain in ring.grains {
 		if grain.born == {} || grain.life <= 0 {continue}
 		age := f32(time.duration_seconds(time.tick_diff(grain.born, m.now)))
 		if age < 0 || age >= grain.life {continue}

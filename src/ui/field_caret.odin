@@ -48,6 +48,9 @@ Carets :: struct {
 	tracked, flying: Caret_Owner,
 	// What this frame's surface that holds the keyboard drew. The window reads it once the frame is built.
 	claim: Caret_Claim,
+	// Stardust's dust, shed by whichever of the window's carets moves: a field's, a terminal's or a
+	// flight between them.
+	dust: caret.Dust_Ring,
 }
 
 // Starts a frame of the window that owns `c`; every attempt to build that frame shares it.
@@ -113,6 +116,7 @@ field_caret_pose :: proc(
 			t := caret.motion_progress(m, carets.frame)
 			if t >= 1 {m.active = false}
 			caret.motion_place(m, t)
+			caret.dust_shed(&carets.dust, m)
 			if m.active {carets.moving = true}
 		}
 		caret.motion_drawn(m)
@@ -140,7 +144,7 @@ field_caret_body :: proc(c: ^Field_Caret, list: ^render.Draw_List, theme: Theme)
 	paint := caret.Paint {
 		shape = style.shape, stroke = style.stroke, color = theme.caret, trail = theme.caret_trail,
 	}
-	caret.motion_body_draw(list, m, paint)
+	caret.motion_body_draw(list, m, paint, &c.carets.dust)
 }
 
 // Draws a caret's head in the cursor's shape. A block covers the text under it, so it draws inside a
