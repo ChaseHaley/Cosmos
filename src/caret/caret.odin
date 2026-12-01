@@ -14,11 +14,26 @@ Preset :: enum u8 {
 	Smear,
 	// A fading, tapering trail follows the cursor to its new place.
 	Trail,
+	// A round tail follows the cursor more slowly, and the smooth band between them is a teardrop.
+	Liquid,
+	// A tapered tail of light follows the path the cursor took, with a bright core and a glow in flight.
+	Comet,
+	// The cursor sheds dust and sparkles on its way, which drift and twinkle as they fade.
+	Stardust,
+	// A long move curves like a gravity assist, and a move sent elsewhere mid-flight keeps its heading.
+	Slingshot,
+	// A long move does not travel: the cursor collapses, a beam crosses, and it forms where it goes.
+	Teleport,
+	// Two strands of ions spiral around the path behind the cursor.
+	Ion,
+	// A wide, soft band behind the cursor shifts through the trail's colours.
+	Aurora,
 }
 
-// Off, the zero value, draws the cursor only where it is. `strength`, 0..1, is how far a smear or
-// trail lags behind the cursor; without `movement` the cursor lands at once and only the smear or
-// trail shows the move.
+// Off, the zero value, draws the cursor only where it is. `duration` is how long the head takes to get
+// where it goes. `strength`, 0..1, is how far a smear, trail or band lags behind the cursor and, for the
+// presets after Trail, how long it, the dust or the ions linger once the head has landed; zero leaves
+// none. Without `movement` the cursor lands at once and only what follows it shows the move.
 Effects :: struct {
 	preset:   Preset,
 	duration: time.Duration,
@@ -33,74 +48,161 @@ effects_active :: proc(e: Effects) -> bool {
 		return false
 	case .Smooth:
 		return e.movement
-	case .Smear, .Trail:
+	case .Teleport:
+		return true
+	case .Smear, .Trail, .Liquid, .Comet, .Stardust, .Slingshot, .Ion, .Aurora:
 		return e.movement || e.strength > 0
 	}
 	return false
 }
 
-// `head` is the cursor, `tail` the far end of its smear or trail. A scheduler may sample them before a
-// build discovers the cursor's next destination, so retarget from the pose the preceding build
+// `head` is the cursor, `tail` the far end of its smear, trail or band. A scheduler may sample them
+// before a build discovers the cursor's next destination, so retarget from the pose the preceding build
 // actually drew, recorded by motion_drawn. Motions start one refresh before the first non-resuming
 // frame, like ui.Motion.
 //
-// A smear or trail follows the path the cursor took: each retarget mid-motion leaves a corner where
-// the head was, and the tail travels through the corners it has yet to pass instead of cutting
+// A smear, trail or band follows the path the cursor took: each retarget mid-motion leaves a corner
+// where the head was, and the tail travels through the corners it has yet to pass instead of cutting
 // straight across to the target. The tail drops a corner once it passes it.
+//
+// How a move goes is decided when it starts (motion_plan): a Slingshot's long move bends through
+// `control`, and a Teleport's long move jumps. Stardust keeps its dust in a ring the head fills as it
+// goes; the dust outlives the move that shed it.
 Motion :: struct {
 	effects:                                  Effects,
 	target, head_from, tail_from, head, tail: render.Rect,
 	drawn_head, drawn_tail:                   render.Rect,
-	// Oldest first, between `tail_from` and `target`; the tail has passed the first `passed`.
+	// Oldest first, between `tail_from` and `target`. The tail has passed the first `passed` points
+	// between those two: the corners, then the points of a curve.
 	corners:                                  [CORNERS_MAX]render.Rect,
 	corner_count, passed, drawn_passed:       int,
 	started:                                  time.Tick,
 	active:                                   bool,
-	progress:                                 f32,
+	// How far the motion is through its whole length, and the head through its move, 0..1.
+	progress, travelled:                      f32,
+	// When the frame the motion was last advanced to shows. What moves on its own, such as dust, a
+	// twinkle or a shimmer, is drawn for it.
+	now:                                      time.Tick,
+	curved, jump:                             bool,
+	control:                                  [2]f32,
+	// How far along its curve the head is, and was when last drawn.
+	along, drawn_along:                       f32,
+	// How far along its move the head has shed its dust, the part of a grain still owed, and the dust.
+	shed, owed:                               f32,
+	dust:                                     [DUST_MAX]Dust,
+	dust_next:                                int,
+	dust_serial:                              u32,
 }
 
 // The most corners a path keeps; past it the oldest goes, and the tail cuts across it.
 CORNERS_MAX :: 16
+// The points between a curve's ends that the tail follows it by.
+@(private)
+CURVE_POINTS :: 14
+// Every point a path can have: its two ends, the corners and a curve's points.
+@(private)
+PATH_MAX :: CORNERS_MAX + CURVE_POINTS + 2
 
 // Sends the cursor toward `target` from the pose last drawn; the motion starts with the next frame
 // that samples it.
 motion_retarget :: proc(m: ^Motion, target: render.Rect) {
+	heading, moving := motion_heading(m)
 	passed := clamp(m.drawn_passed, 0, m.corner_count)
 	count := m.corner_count - passed
 	copy(m.corners[:count], m.corners[passed:m.corner_count])
 	if !path_follows(m.effects) {
 		count = 0
-	} else if last := count > 0 ? m.corners[count - 1] : m.drawn_tail; m.drawn_head != last {
-		if count == CORNERS_MAX {
-			copy(m.corners[:], m.corners[1:])
-			count -= 1
+	} else {
+		// The tail keeps to the part of a curve the head passed, by the curve's points, while there is
+		// still a tail on it.
+		if m.curved && m.active {
+			for j in max(0, m.drawn_passed - m.corner_count) ..< CURVE_POINTS {
+				u := curve_point(j)
+				if u >= m.drawn_along {break}
+				count = corner_push(&m.corners, count, curve_box(m, u))
+			}
 		}
-		m.corners[count] = m.drawn_head
-		count += 1
+		if last := count > 0 ? m.corners[count - 1] : m.drawn_tail; m.drawn_head != last {
+			count = corner_push(&m.corners, count, m.drawn_head)
+		}
 	}
 	m.corner_count, m.passed, m.drawn_passed = count, 0, 0
 	m.head_from, m.tail_from = m.drawn_head, m.drawn_tail
 	m.target, m.started, m.active = target, {}, true
+	motion_plan(m, heading, moving)
+}
+
+// Appends `corner` to the `count` corners, dropping the oldest when they are full; the new count.
+@(private)
+corner_push :: proc(corners: ^[CORNERS_MAX]render.Rect, count: int, corner: render.Rect) -> int {
+	count := count
+	if count == CORNERS_MAX {
+		copy(corners[:], corners[1:])
+		count -= 1
+	}
+	corners[count] = corner
+	return count + 1
+}
+
+// Decides how the move from `head_from` to `target` goes. A long move, more than LONG_MOVE times the
+// cursor's height, jumps for Teleport and curves for Slingshot: on from `heading` when the head was
+// `moving`, otherwise bowing up when it goes right and down when it goes left. Call it after setting up
+// a motion by hand; motion_retarget calls it.
+motion_plan :: proc(m: ^Motion, heading: [2]f32 = {}, moving := false) {
+	from, to := centre(m.head_from), centre(m.target)
+	d := to - from
+	distance := math.sqrt(d.x * d.x + d.y * d.y)
+	long := distance > LONG_MOVE * max(m.head_from.height, m.target.height)
+	m.jump = m.effects.preset == .Teleport && long
+	m.curved = m.effects.preset == .Slingshot && long
+	m.along, m.drawn_along, m.shed = 0, 0, 0
+	if !m.curved {return}
+	if moving {
+		m.control = from + heading * distance * 0.5
+	} else {
+		side: f32 = d.x >= 0 ? -1 : 1
+		m.control = (from + to) / 2 + [2]f32{-d.y, d.x} * 0.32 * side
+	}
+}
+
+// Which way the head was heading as last drawn, and whether it was still on its way.
+@(private)
+motion_heading :: proc(m: ^Motion) -> (heading: [2]f32, moving: bool) {
+	if !m.active || m.travelled >= 1 {return}
+	from, to := centre(m.head_from), centre(m.target)
+	d := to - from
+	if m.curved {
+		u := m.drawn_along
+		d = 2 * (1 - u) * (m.control - from) + 2 * u * (to - m.control)
+	}
+	length := math.sqrt(d.x * d.x + d.y * d.y)
+	if length <= 0 {return}
+	return d / length, true
 }
 
 // Records the pose a build drew, which the next retarget starts from.
 motion_drawn :: proc(m: ^Motion) {
-	m.drawn_head, m.drawn_tail, m.drawn_passed = m.head, m.tail, m.passed
+	m.drawn_head, m.drawn_tail, m.drawn_passed, m.drawn_along = m.head, m.tail, m.passed, m.along
 }
 
 // The corners between the tail and the head, oldest first.
 motion_corners :: proc(m: ^Motion) -> []render.Rect {
-	return m.corners[m.passed:m.corner_count]
+	return m.corners[min(m.passed, m.corner_count):m.corner_count]
 }
 
-// Only a smear or trail with a tail behind the head has a path to follow.
+// Only a preset with a tail behind the head has a path to follow, and only at some strength.
 @(private)
 path_follows :: proc(e: Effects) -> bool {
-	return (e.preset == .Smear || e.preset == .Trail) && e.strength > 0
+	#partial switch e.preset {
+	case .Smear, .Trail, .Liquid, .Comet, .Slingshot, .Ion, .Aurora:
+		return e.strength > 0
+	}
+	return false
 }
 
-// Advances the motion to `frame`; true when the cursor's pose changed. Without `enabled` a motion
-// lands at once. Settling reports a change once, and a cursor at rest reports none.
+// Advances the motion to `frame`; true when what it draws changed. Without `enabled` a motion lands at
+// once. Settling reports a change once, and a cursor at rest reports none. What lingers after the head
+// lands, and dust, change every frame until the motion ends.
 motion_animate :: proc(m: ^Motion, frame: render.Frame_Time, enabled: bool) -> bool {
 	if !m.active {return false}
 	if !enabled || frame.display == {} {
@@ -112,40 +214,108 @@ motion_animate :: proc(m: ^Motion, frame: render.Frame_Time, enabled: bool) -> b
 	t := motion_progress(m, frame)
 	if t >= 1 {m.active = false}
 	motion_place(m, t)
-	return !m.active || m.head != head || m.tail != tail
+	#partial switch m.effects.preset {
+	case .Smooth, .Smear, .Trail:
+		return !m.active || m.head != head || m.tail != tail
+	}
+	return true
 }
 
 // How far along the motion is at `frame`, 0..1. The first non-resuming frame starts it.
 motion_progress :: proc(m: ^Motion, frame: render.Frame_Time) -> f32 {
+	m.now = frame.display
 	if m.started == {} {
 		if frame.resuming {return 0}
 		m.started = time.tick_add(frame.display, -frame.period)
 	}
-	return clamp(f32(time.tick_diff(m.started, frame.display)) / f32(m.effects.duration), 0, 1)
+	_, length := motion_timing(m)
+	if length <= 0 {return 1}
+	return clamp(f32(time.tick_diff(m.started, frame.display)) / f32(length), 0, 1)
+}
+
+// How long the head takes to move, and the whole motion with what lingers after it lands.
+motion_timing :: proc(m: ^Motion) -> (travel, length: time.Duration) {
+	e := m.effects
+	if m.jump {
+		travel = TELEPORT_TIME + e.duration * 6 / 5
+		return travel, travel
+	}
+	travel = m.curved ? e.duration * 8 / 5 : e.duration
+	return travel, travel + linger(e)
 }
 
 // Places the head and the tail at progress `t`; a settled cursor sits on its target. The head lands on
-// whole pixels, like the cells or glyphs it passes, so its text clip and its rect agree. The tail
-// goes along the path through the corners, the head straight from the last of them.
+// whole pixels, like the cells or glyphs it passes, so its text clip and its rect agree. The tail goes
+// along the path through the corners and a curve's points, the head straight from the last corner, or
+// along its curve. A Teleport's jumping head forms at the target.
 motion_place :: proc(m: ^Motion, t: f32) {
 	m.progress = t
 	if !m.active {
 		m.head, m.tail = m.target, m.target
 		m.corner_count, m.passed = 0, 0
+		m.travelled, m.along = 1, 1
 		return
 	}
-	head, tail := curves(m.effects, t)
+	travel, length := motion_timing(m)
+	m.travelled = clamp(t * f32(length) / f32(max(travel, 1)), 0, 1)
+	head, tail := curves(m.effects, t, m.travelled)
 	h := lerp(m.head_from, m.target, head)
+	if m.jump {
+		h = jump_head(m.target, t)
+	} else if m.curved {
+		m.along = head
+		h = curve_box(m, head)
+	}
 	left, top := math.round(h.x), math.round(h.y)
 	m.head = {left, top, math.round(h.x + h.width) - left, math.round(h.y + h.height) - top}
-	points: [CORNERS_MAX + 2]render.Rect
-	n := path_points(&points, m.tail_from, m.corners[:m.corner_count], m.target)
+	points: [PATH_MAX]render.Rect
+	n := motion_path(m, &points)
 	m.tail, m.passed = path_at(points[:n], tail)
+	if m.effects.preset == .Stardust {dust_shed(m, head)}
+}
+
+// The motion's whole path in `points`: where the tail set out, the corners, a curve's points and the
+// target. Returns how many points it has.
+@(private)
+motion_path :: proc(m: ^Motion, points: ^[PATH_MAX]render.Rect) -> int {
+	points[0] = m.tail_from
+	copy(points[1:], m.corners[:m.corner_count])
+	n := m.corner_count + 1
+	if m.curved {
+		for j in 0 ..< CURVE_POINTS {
+			points[n] = curve_box(m, curve_point(j))
+			n += 1
+		}
+	}
+	points[n] = m.target
+	return n + 1
+}
+
+// Where point `j` of a curve lies along it, 0..1.
+@(private)
+curve_point :: proc(j: int) -> f32 {
+	return f32(j + 1) / f32(CURVE_POINTS + 1)
+}
+
+// The cursor's cell a fraction `u` of the way along its curve: its centre on the curve from head_from
+// through `control` to the target, its size between theirs.
+@(private)
+curve_box :: proc(m: ^Motion, u: f32) -> render.Rect {
+	from, to := centre(m.head_from), centre(m.target)
+	v := 1 - u
+	at := v * v * from + 2 * v * u * m.control + u * u * to
+	size := lerp(m.head_from, m.target, u)
+	return {at.x - size.width / 2, at.y - size.height / 2, size.width, size.height}
+}
+
+@(private)
+centre :: proc(r: render.Rect) -> [2]f32 {
+	return {r.x + r.width / 2, r.y + r.height / 2}
 }
 
 // Lays out `from`, `corners` and `to` as one path in `points`, returning how many points it has.
 @(private)
-path_points :: proc(
+path_join :: proc(
 	points: ^[CORNERS_MAX + 2]render.Rect, from: render.Rect, corners: []render.Rect, to: render.Rect,
 ) -> int {
 	points[0] = from
@@ -158,7 +328,7 @@ path_points :: proc(
 // the inner points lie behind it.
 @(private)
 path_at :: proc(points: []render.Rect, t: f32) -> (at: render.Rect, passed: int) {
-	lengths: [CORNERS_MAX + 1]f32
+	lengths: [PATH_MAX - 1]f32
 	total := path_lengths(points, &lengths)
 	last := len(points) - 1
 	if total <= 0 {return lerp(points[0], points[last], t), 0}
@@ -175,7 +345,7 @@ path_at :: proc(points: []render.Rect, t: f32) -> (at: render.Rect, passed: int)
 
 // Fills in the length of each step of `points` between centres and returns their sum.
 @(private)
-path_lengths :: proc(points: []render.Rect, lengths: ^[CORNERS_MAX + 1]f32) -> (total: f32) {
+path_lengths :: proc(points: []render.Rect, lengths: ^[PATH_MAX - 1]f32) -> (total: f32) {
 	for i in 1 ..< len(points) {
 		a, b := points[i - 1], points[i]
 		dx := b.x + b.width / 2 - a.x - a.width / 2
@@ -210,7 +380,7 @@ body_draw :: proc(
 ) {
 	if e.strength <= 0 || (e.preset != .Smear && e.preset != .Trail) {return}
 	points: [CORNERS_MAX + 2]render.Rect
-	n := path_points(&points, tail, corners[:min(len(corners), CORNERS_MAX)], head)
+	n := path_join(&points, tail, corners[:min(len(corners), CORNERS_MAX)], head)
 	// A step that goes nowhere draws nothing of its own.
 	kept := 1
 	for i in 1 ..< n {
@@ -220,7 +390,7 @@ body_draw :: proc(
 		}
 	}
 	if kept < 2 {return}
-	lengths: [CORNERS_MAX + 1]f32
+	lengths: [PATH_MAX - 1]f32
 	total := path_lengths(points[:kept], &lengths)
 	trail := e.preset == .Trail
 	along: f32
@@ -245,23 +415,31 @@ taper :: proc(r: render.Rect, f: f32) -> render.Rect {
 	return {r.x + shrink_x, r.y + shrink_y, r.width - 2 * shrink_x, r.height - 2 * shrink_y}
 }
 
-// How far along their paths the head and the tail are at progress `t`. Both settle exactly at 1. The
-// head decelerates; a smear's tail eases in and out behind it, so the cursor stretches and then
-// contracts, and a trail's tail lingers longer still.
+// How far along their paths the head and the tail are at progress `t` through the whole motion, the
+// head having `travelled` through its move. Both settle exactly at 1. The head decelerates, a
+// Slingshot's harder; a smear's or a Liquid's tail eases in and out behind it, so the cursor stretches
+// and then contracts, and a trail's or band's tail lingers longer still. The presets after Trail give
+// strength room to show in their lingering, so even a weak one leaves a visible tail.
 @(private)
-curves :: proc(e: Effects, t: f32) -> (head, tail: f32) {
-	u := 1 - t
-	head = e.movement ? 1 - u * u * u : 1
+curves :: proc(e: Effects, t, travelled: f32) -> (head, tail: f32) {
+	u := 1 - travelled
+	head = 1
+	if e.movement {head = e.preset == .Slingshot ? 1 - u * u * u * u : 1 - u * u * u}
+	s := clamp(e.strength, 0, 1)
 	lag: f32
 	switch e.preset {
-	case .Off, .Smooth:
+	case .Off, .Smooth, .Stardust, .Teleport:
 		return head, head
 	case .Smear:
 		lag = t * t * (3 - 2 * t)
 	case .Trail:
 		lag = t * t
+	case .Liquid:
+		lag, s = t * t * (3 - 2 * t), math.sqrt(s)
+	case .Comet, .Slingshot, .Ion, .Aurora:
+		lag, s = t * t, math.sqrt(s)
 	}
-	return head, head + (lag - head) * clamp(e.strength, 0, 1)
+	return head, head + (lag - head) * s
 }
 
 @(private)
@@ -390,10 +568,13 @@ Shape :: enum u8 {
 
 // A cursor as one frame drew it. `head` and `tail` are the cells where the head and the far end of its
 // smear or trail were drawn and `target` is the cell it is heading for; `shape` fills part of each.
+// What follows the moving cursor is drawn in `trail`: the trail's colour, then the second and third of
+// the presets that use several. A zero colour follows the one before it, and the first the cursor's.
 Paint :: struct {
 	head, tail, target:       render.Rect,
 	shape:                    Shape,
 	color, text_color:        render.Color,
+	trail:                    [3]render.Color,
 	stroke, minimum_contrast: f32,
 }
 
@@ -427,7 +608,8 @@ shape_draw :: proc(
 }
 
 // The smear or trail from the paint's tail through `corners` to its head, as the cursor's shape fills
-// each of their cells.
+// each of their cells, in the paint's colour.
+@(private)
 paint_body_draw :: proc(
 	list: ^render.Draw_List, p: Paint, corners: []render.Rect, e: Effects, progress: f32,
 ) {

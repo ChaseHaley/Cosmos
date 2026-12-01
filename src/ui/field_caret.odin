@@ -121,7 +121,7 @@ field_caret_pose :: proc(
 	if carets == nil {return head, true}
 	paint := caret.Paint {
 		head = head, tail = m.tail, target = cell, shape = carets.style.shape, stroke = carets.style.stroke,
-		color = theme.caret, text_color = theme.caret_text,
+		color = theme.caret, text_color = theme.caret_text, trail = theme.caret_trail,
 	}
 	if caret_claim(carets, caret_owner_of(c), paint, carets.style.blinks) {
 		// A flight draws the caret; the field starts afresh where it lands.
@@ -132,15 +132,15 @@ field_caret_pose :: proc(
 	return head, true
 }
 
-// The smear or trail behind a moving caret, drawn under the field's text.
+// What follows a moving caret, drawn under the field's text.
 field_caret_body :: proc(c: ^Field_Caret, list: ^render.Draw_List, theme: Theme) {
 	m := &c.motion
 	if !m.active || c.carets == nil {return}
 	style := c.carets.style
 	paint := caret.Paint {
-		head = m.head, tail = m.tail, shape = style.shape, stroke = style.stroke, color = theme.caret,
+		shape = style.shape, stroke = style.stroke, color = theme.caret, trail = theme.caret_trail,
 	}
-	caret.paint_body_draw(list, paint, caret.motion_corners(m), m.effects, m.progress)
+	caret.motion_body_draw(list, m, paint)
 }
 
 // Draws a caret's head in the cursor's shape. A block covers the text under it, so it draws inside a
