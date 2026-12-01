@@ -38,6 +38,7 @@
     "background": "#ffffff",
     "cursor": "",
     "cursor_text": "",
+    "cursor_trail": "",
     "selection_background": "#e4e0fb",
     "selection_foreground": "",
     "search_foreground": "#18181b",

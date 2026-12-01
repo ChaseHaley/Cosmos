@@ -22,6 +22,10 @@ Theme :: struct {
 	// one.
 	caret, caret_text, text_selection: render.Color,
 	text_selection_text: Maybe(render.Color),
+	// The colours of the caret's animation: trails, particles and beams in [0], and the second and third
+	// colours of an animation that uses several. [0] is the zero colour, alpha 0, when the theme sets
+	// none, meaning the animation follows the caret.
+	caret_trail: [3]render.Color,
 	// The shared raised-hover look. `rim` is the colour of the pointer-following edge light;
 	// `hover_edge` is the hairline that holds a light fill's shape. Lift and gloss scale the raise and
 	// its sheen, from 0 for none.

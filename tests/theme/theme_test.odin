@@ -81,6 +81,34 @@ a_loop_of_followers_names_itself_and_falls_back :: proc(t: ^testing.T) {
 }
 
 @(test)
+cursor_trail_colors_follow_the_cursor_information_and_success :: proc(t: ^testing.T) {
+	layer := theme.Layer {
+		id = "custom",
+	}
+	layer.colors[.Info] = {1, 2, 3, 255}
+	layer.colors[.Success] = {4, 5, 6, 255}
+	layer.overrides += {.Info, .Success}
+	resolved := theme.resolve(nil, &layer)
+	_, set := theme.cursor_trail(resolved)
+	testing.expect(t, !set)
+	testing.expect_value(t, resolved.colors[.Cursor_Trail_2], theme.Color{1, 2, 3, 255})
+	testing.expect_value(t, resolved.colors[.Cursor_Trail_3], theme.Color{4, 5, 6, 255})
+
+	// The trail may follow a color that always has one, but being optional, nothing follows it.
+	value, problem := theme.value_parse(.Cursor_Trail, "accent", .Strict)
+	testing.expect_value(t, problem, theme.Value_Problem.None)
+	layer.linked += {.Cursor_Trail}
+	layer.target[.Cursor_Trail] = value.target
+	layer.overrides += {.Cursor_Trail}
+	resolved = theme.resolve(nil, &layer)
+	color, followed := theme.cursor_trail(resolved)
+	testing.expect(t, followed)
+	testing.expect_value(t, color, resolved.colors[.Accent].rgb)
+	_, optional := theme.value_parse(.Cursor_Trail_2, "cursor_trail", .Strict)
+	testing.expect_value(t, optional, theme.Value_Problem.Optional_Link)
+}
+
+@(test)
 values_refuse_what_cannot_be_followed :: proc(t: ^testing.T) {
 	_, self := theme.value_parse(.Accent, "accent", .Strict)
 	testing.expect_value(t, self, theme.Value_Problem.Self_Link)

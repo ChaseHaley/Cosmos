@@ -44,6 +44,7 @@
     "background": "#24273a",
     "cursor": "",
     "cursor_text": "",
+    "cursor_trail": "",
     "selection_background": "#f4dbd6",
     "selection_foreground": "#24273a",
     "search_foreground": "#24273a",

@@ -17,6 +17,8 @@ theme_from :: proc(t: theme.Theme, hover_lift, hover_gloss: f32) -> Theme {
 		return colour.rgba(value.rgb, f32(value.a) / 255)
 	}
 	text, raised, accent := t.colors[.Text].rgb, t.colors[.Surface].rgb, t.colors[.Accent].rgb
+	trail: render.Color
+	if value, set := theme.cursor_trail(t); set {trail = colour.rgba(value)}
 	return {
 		window = c(t, .Window),
 		pane = c(t, .Pane),
@@ -31,6 +33,7 @@ theme_from :: proc(t: theme.Theme, hover_lift, hover_gloss: f32) -> Theme {
 		focus = c(t, .Focus),
 		caret = colour.rgba(theme.cursor(t)),
 		caret_text = colour.rgba(theme.cursor_text(t)),
+		caret_trail = {trail, c(t, .Cursor_Trail_2), c(t, .Cursor_Trail_3)},
 		text_selection = c(t, .Selection_Background),
 		text_selection_text = t.colors[.Selection_Foreground].a != 0 ? c(t, .Selection_Foreground) : nil,
 		error = c(t, .Danger),

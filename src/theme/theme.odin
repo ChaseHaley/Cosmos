@@ -100,6 +100,9 @@ Token :: enum {
 	Background,
 	Cursor,
 	Cursor_Text,
+	Cursor_Trail,
+	Cursor_Trail_2,
+	Cursor_Trail_3,
 	Selection_Background,
 	Selection_Foreground,
 	Search_Foreground,
@@ -124,10 +127,11 @@ Token :: enum {
 }
 FIRST_TERMINAL_TOKEN :: Token.Foreground
 
-// Opaque colors are `#rrggbb`; translucent interface colors may add an alpha byte. Optional is the
-// selection text color alone, whose empty value keeps each cell's own colors. Clear colors, the
-// Markdown element colors, take an alpha byte too and may be none (alpha 0), meaning no fill or the
-// text color around; unlike an optional color, none is a value, so another color may follow them.
+// Opaque colors are `#rrggbb`; translucent interface colors may add an alpha byte. Optional colors,
+// the cursor's and the selection text's, may be empty, which keeps what each surface draws without
+// them. Clear colors, the Markdown element colors, take an alpha byte too and may be none (alpha 0),
+// meaning no fill or the text color around; unlike an optional color, none is a value, so another
+// color may follow them.
 Kind :: enum {
 	Opaque,
 	Translucent,
@@ -457,6 +461,24 @@ TOKENS :: [Token]Token_Info {
 		"Text under a block cursor; empty follows the text on accent.",
 		.Optional,
 	},
+	.Cursor_Trail = {
+		"cursor_trail",
+		"Cursor trail",
+		"Trails, particles and beams of the cursor animation; empty follows the cursor.",
+		.Optional,
+	},
+	.Cursor_Trail_2 = {
+		"cursor_trail_2",
+		"Cursor trail 2",
+		"Second color of cursor animations that use several; follows Information.",
+		.Opaque,
+	},
+	.Cursor_Trail_3 = {
+		"cursor_trail_3",
+		"Cursor trail 3",
+		"Third color of cursor animations that use several; follows Success.",
+		.Opaque,
+	},
 	.Selection_Background = {
 		"selection_background",
 		"Selection background",
@@ -661,9 +683,10 @@ loop_text :: proc(linked: bit_set[Token], target: ^[Token]Token) -> string {
 	return strings.to_string(b)
 }
 
-// The colors a token follows until a theme says otherwise, so the Markdown element colors draw what
-// the shared colors do and move with them in every theme. Theme files need not list them. A token with
-// no entry holds a concrete color; a Clear one with none is none.
+// The colors a token follows until a theme says otherwise, so the Markdown element colors and the
+// cursor animation's further colors draw what the shared colors do and move with them in every theme.
+// Theme files need not list them. A token with no entry holds a concrete color; a Clear one with none
+// is none.
 @(rodata)
 DEFAULT_LINKS := #partial [Token]Maybe(Token) {
 	.Md_Paragraph_Text         = .Text,
@@ -700,6 +723,8 @@ DEFAULT_LINKS := #partial [Token]Maybe(Token) {
 	.Md_Property_Key_Text      = .Muted,
 	.Md_Property_Value_Text    = .Text,
 	.Md_Properties_Background  = .Code_Background,
+	.Cursor_Trail_2            = .Info,
+	.Cursor_Trail_3            = .Success,
 }
 
 // Marks every token with a default link as following it, over the colors `t` holds.
@@ -763,6 +788,13 @@ cursor :: proc(t: Theme) -> colour.Value {
 cursor_text :: proc(t: Theme) -> colour.Value {
 	if c := t.colors[.Cursor_Text]; c.a != 0 {return c.rgb}
 	return t.colors[.Accent_Text].rgb
+}
+
+// The theme's own color for the cursor animation's trails, particles and beams, and whether it sets
+// one; without one the animation draws in the cursor's color.
+cursor_trail :: proc(t: Theme) -> (color: colour.Value, set: bool) {
+	c := t.colors[.Cursor_Trail]
+	return c.rgb, c.a != 0
 }
 
 // How a theme file or settings line writes a Clear color that is none.
