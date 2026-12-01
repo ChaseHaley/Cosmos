@@ -215,10 +215,11 @@ a_slingshot_curves_long_moves_and_keeps_its_heading :: proc(t: ^testing.T) {
 }
 
 // A Teleport's long move does not travel: the head is nowhere until it forms at the target, while a beam
-// crosses. A short move glides. Teleport moves even at no strength.
+// crosses. Sent on before its head forms, the next jump's beam is lit at once and goes through the place
+// it was jumping to. A short move glides. Teleport moves even at no strength.
 @(test)
 a_teleport_jumps_long_moves_and_glides_short_ones :: proc(t: ^testing.T) {
-	a, b := render.Rect{0, 0, 10, 20}, render.Rect{300, 200, 10, 20}
+	a, b, c := render.Rect{0, 0, 10, 20}, render.Rect{300, 200, 10, 20}, render.Rect{0, 380, 10, 20}
 	e := caret.Effects{preset = .Teleport, duration = 100 * time.Millisecond, movement = true}
 	testing.expect(t, caret.effects_active(e))
 	m := caret.Motion{effects = e, target = a, head = a, tail = a, drawn_head = a, drawn_tail = a}
@@ -231,9 +232,16 @@ a_teleport_jumps_long_moves_and_glides_short_ones :: proc(t: ^testing.T) {
 	defer render.draw_list_destroy(&list)
 	_ = render.push_layer(&list, {0, 0, 400, 400})
 	caret.motion_body_draw(&list, &m, paint_of({1, 1, 1, 1}))
-	beam := 0
-	for r in list.rects {if r.fill == render.RECT_FILL_SEGMENT && r.rect.width > 250 {beam += 1}}
-	testing.expect(t, beam > 0)
+	testing.expect(t, count_fill(&list, render.RECT_FILL_RIBBON) > 0)
+	testing.expect(t, ribbon_through(&list, a) && ribbon_through(&list, b))
+	caret.motion_drawn(&m)
+	caret.motion_retarget(&m, c)
+	testing.expect(t, m.jump)
+	caret.motion_place(&m, 0.02)
+	render.draw_list_reset(&list)
+	_ = render.push_layer(&list, {0, 0, 400, 400})
+	caret.motion_body_draw(&list, &m, paint_of({1, 1, 1, 1}))
+	testing.expect(t, ribbon_through(&list, a) && ribbon_through(&list, b) && ribbon_through(&list, c))
 	caret.motion_place(&m, 0.9)
 	testing.expect(t, m.head.width > 0 && m.head.height > 0)
 
@@ -242,6 +250,69 @@ a_teleport_jumps_long_moves_and_glides_short_ones :: proc(t: ^testing.T) {
 	testing.expect(t, !short.jump)
 	caret.motion_place(&short, 0.5)
 	testing.expect(t, short.head.x > 0 && short.head.x < 10)
+}
+
+// Whether a ribbon in `list` has a point at the centre of `cell`.
+@(private)
+ribbon_through :: proc(list: ^render.Draw_List, cell: render.Rect) -> bool {
+	for r in list.rects {
+		if r.fill != render.RECT_FILL_RIBBON_POINT {continue}
+		if abs(r.rect.x - cell.x - cell.width / 2) < 0.5 && abs(r.rect.y - cell.y - cell.height / 2) < 0.5 {
+			return true
+		}
+	}
+	return false
+}
+
+// A cursor sent on before its head arrives, as when a key repeats, leaves its band, ions or beam
+// through every place it was sent, not only where the head had got to: down a column and along a row
+// they bend at the cell it turned at. A straight run adds no corners, so a long one leaves room for turns.
+@(test)
+trails_go_through_every_place_the_cursor_was_sent :: proc(t: ^testing.T) {
+	cell :: proc(column, row: int) -> render.Rect {return {f32(column) * 10, f32(row) * 20, 10, 20}}
+	period := 33 * time.Millisecond
+	turn := cell(0, 20)
+	list := render.draw_list_init()
+	defer render.draw_list_destroy(&list)
+	for preset in ([?]caret.Preset{.Liquid, .Comet, .Ion, .Aurora, .Teleport}) {
+		e := caret.Effects{preset = preset, duration = 100 * time.Millisecond, strength = 1, movement = true}
+		s := cell(0, 0)
+		m := caret.Motion{effects = e, target = s, head = s, tail = s, drawn_head = s, drawn_tail = s}
+		now := time.tick_now()
+		for i in 1 ..= 26 {
+			caret.motion_retarget(&m, i <= 20 ? cell(0, i) : cell(i - 20, 20))
+			now = time.tick_add(now, period)
+			caret.motion_animate(&m, {display = now, period = period}, true)
+			caret.motion_drawn(&m)
+		}
+		testing.expectf(t, m.tail.x == 0 && m.tail.y < turn.y, "%v: the tail is past the turn", preset)
+		corners := caret.motion_corners(&m)
+		testing.expectf(t, len(corners) == 2 && corners[0] == turn, "%v: corners %v", preset, corners)
+		render.draw_list_reset(&list)
+		_ = render.push_layer(&list, {0, 0, 400, 500})
+		caret.motion_body_draw(&list, &m, paint_of({1, 1, 1, 1}))
+		testing.expectf(t, ribbon_through(&list, turn), "%v: no ribbon through the turn", preset)
+	}
+}
+
+// A path with more turns than it keeps starts at the oldest turn it still has, rather than cutting
+// straight across from where it set out.
+@(test)
+a_path_too_long_to_keep_starts_at_its_oldest_turn :: proc(t: ^testing.T) {
+	e := caret.Effects{preset = .Aurora, duration = 100 * time.Millisecond, strength = 1, movement = true}
+	zig :: proc(i: int) -> render.Rect {return {i % 2 == 0 ? 0 : 300, f32(i) * 20, 10, 20}}
+	s := zig(0)
+	m := caret.Motion{effects = e, target = s, head = s, tail = s, drawn_head = s, drawn_tail = s}
+	for i in 1 ..= caret.CORNERS_MAX + 5 {
+		caret.motion_retarget(&m, zig(i))
+		caret.motion_place(&m, 0.01)
+		caret.motion_drawn(&m)
+	}
+	corners := caret.motion_corners(&m)
+	testing.expect_value(t, len(corners), caret.CORNERS_MAX)
+	first := int(corners[0].y / 20)
+	testing.expect_value(t, m.tail_from, zig(first - 1))
+	for corner, k in corners {testing.expect_value(t, corner, zig(first + k))}
 }
 
 // Ions sit on both sides of the path in two strands, in the first and second trail colours, within a

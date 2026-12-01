@@ -8,20 +8,26 @@ import "core:time"
 // and a beam. Their sizes follow the cursor's cell and the stroke, so they keep their look at any
 // font size and scale.
 
-// A move longer than this many cursor heights is a long one: Slingshot curves it, Teleport jumps it.
+// A move longer than this many cursor heights is a long one, which Slingshot curves.
 LONG_MOVE :: f32(1.5)
+// Teleport jumps a move longer than this many cursor heights and glides the rest, so a key held down,
+// whose moves can come a few rows at a time, glides with its beam rather than flickering out and in.
+TELEPORT_MOVE :: f32(4)
 // A Teleport's jump takes this long plus the move's duration and a fifth.
 TELEPORT_TIME :: 260 * time.Millisecond
 
 // How long what follows the head lingers after it lands, in milliseconds at full strength: a band
-// shrinks into the head and fades, ions thin out. Dust lives DUST_LIFE_MIN plus DUST_LIFE_SPAN times
-// the strength. A Liquid's tail lags by its duration times LIQUID_LAG at full strength.
+// shrinks into the head and fades, ions thin out, a glide's beam drains into the head. Dust lives
+// DUST_LIFE_MIN plus DUST_LIFE_SPAN times the strength. A Liquid's tail lags by its duration times
+// LIQUID_LAG at full strength.
 @(private)
 COMET_LINGER :: 520
 @(private)
 ION_LINGER :: 600
 @(private)
 AURORA_LINGER :: 900
+@(private)
+TELEPORT_LINGER :: 400
 @(private)
 DUST_LIFE_MIN :: 350
 @(private)
@@ -44,6 +50,8 @@ linger :: proc(e: Effects) -> time.Duration {
 		ms = ION_LINGER * s
 	case .Aurora:
 		ms = AURORA_LINGER * s
+	case .Teleport:
+		ms = TELEPORT_LINGER * s
 	}
 	return time.Duration(ms * f64(time.Millisecond))
 }
@@ -231,10 +239,10 @@ Node :: struct {
 }
 
 // The path from the tail to the head as the cursor's shape fills it, oldest first, in `nodes`: the
-// tail, the corners and curve points the tail has yet to pass and the head has passed, then the head.
-// Long steps are split until each is at most an eighth of the path, as far as the points allow, so a
-// taper or a gradient bends smoothly along them. Returns the node count, under 2 when the tail is at
-// the head, and the path's length.
+// tail, the corners and curve points the tail has yet to pass and the head has passed, then the head, or
+// for a Teleport's jump the target its beam crosses to. Long steps are split until each is at most an
+// eighth of the path, as far as the points allow, so a taper or a gradient bends smoothly along them.
+// Returns the node count, under 2 when the tail is at the head, and the path's length.
 @(private)
 trail_nodes :: proc(m: ^Motion, p: Paint, nodes: ^[render.RIBBON_POINTS_MAX]Node) -> (n: int, total: f32) {
 	boxes: [PATH_MAX]render.Rect
@@ -253,7 +261,7 @@ trail_nodes :: proc(m: ^Motion, p: Paint, nodes: ^[render.RIBBON_POINTS_MAX]Node
 			count += 1
 		}
 	}
-	boxes[count] = m.head
+	boxes[count] = m.jump ? m.target : m.head
 	count += 1
 	kept: [PATH_MAX]Node
 	#assert(PATH_MAX <= render.RIBBON_POINTS_MAX, "a whole path must fit one ribbon")
@@ -494,32 +502,43 @@ dust_draw :: proc(
 	}
 }
 
-// A jump: the cursor collapses where it was into a line and a point, with scanlines; a beam flashes from
-// there to the target with a bright packet riding it; scanlines close in on the target as the head
-// forms there (jump_head). A short move glides instead and draws nothing here.
+// A jump: the cursor collapses where it was into a line and a point, with scanlines; a beam flashes along
+// the path, from where it sets out through every place the cursor was sent to the target, with a bright
+// packet riding it; scanlines close in on the target as the head forms there (jump_head). A jump that
+// relays another has no cursor left to collapse, and its beam is lit from the start, so a run of jumps
+// keeps a beam showing. A short move glides, with a fainter beam behind it along the path that drains
+// into the head once it lands.
 @(private)
 teleport_draw :: proc(list: ^render.Draw_List, m: ^Motion, p: Paint, colors: [3]render.Color) {
-	if !m.jump {return}
-	k := m.progress
 	stroke := max(p.stroke, 1)
 	strength := 0.3 + 0.7 * clamp(m.effects.strength, 0, 1)
-	from := shape_box(p.shape, p.stroke, m.head_from)
-	a, b := centre(m.head_from), centre(m.target)
-	if leaving := clamp(k / JUMP_LEAVES, 0, 1); leaving < 1 {
-		e := leaving * leaving
-		w := from.width * (1 - 0.75 * e)
-		h := max(from.height * math.pow(1 - e, 1.5), stroke)
-		c := centre(from)
-		_ = render.push_rect(list, {rect = {c.x - w / 2, c.y - h / 2, w, h}, color = p.color})
-		scanlines_draw(list, m.head_from, 1 - leaving, colors[0], stroke)
+	nodes: [render.RIBBON_POINTS_MAX]Node
+	n, total := trail_nodes(m, p, &nodes)
+	if !m.jump {
+		if n >= 2 {beam_draw(list, nodes[:n], total, stroke, colors[0], {0, strength * remaining(m)}, 0.5)}
+		return
 	}
-	beam := clamp((k - JUMP_BEAM[0]) / (JUMP_BEAM[1] - JUMP_BEAM[0]), 0, 1)
-	if beam > 0 && beam < 1 {
+	k := m.progress
+	beam: f32
+	if m.relay {
+		beam = 0.5 + 0.5 * clamp(k / JUMP_BEAM[1], 0, 1)
+	} else {
+		from := shape_box(p.shape, p.stroke, m.head_from)
+		if leaving := clamp(k / JUMP_LEAVES, 0, 1); leaving < 1 {
+			e := leaving * leaving
+			w := from.width * (1 - 0.75 * e)
+			h := max(from.height * math.pow(1 - e, 1.5), stroke)
+			c := centre(from)
+			_ = render.push_rect(list, {rect = {c.x - w / 2, c.y - h / 2, w, h}, color = p.color})
+			scanlines_draw(list, m.head_from, 1 - leaving, colors[0], stroke)
+		}
+		beam = clamp((k - JUMP_BEAM[0]) / (JUMP_BEAM[1] - JUMP_BEAM[0]), 0, 1)
+	}
+	if beam > 0 && beam < 1 && n >= 2 {
 		bell := math.sin(math.PI * beam)
-		_ = render.push_segment(list, a, b, (4 + 4 * bell) * stroke, faded(colors[0], 0.18 * bell * strength))
-		_ = render.push_segment(list, a, b, (1 + 2 * bell) * stroke, faded(colors[0], 0.75 * bell * strength))
+		beam_draw(list, nodes[:n], total, stroke, colors[0], {bell * strength, bell * strength}, bell)
 		q := beam < 0.5 ? 2 * beam * beam : 1 - 2 * (1 - beam) * (1 - beam)
-		packet := a + (b - a) * q
+		packet := node_at(nodes[:n], q * total)
 		r := 2.4 * stroke
 		_ = render.push_rect(list, {
 			rect = {packet.x - r, packet.y - r, 2 * r, 2 * r}, color = faded(colors[1], bell), radius = r,
@@ -528,6 +547,37 @@ teleport_draw :: proc(list: ^render.Draw_List, m: ^Motion, p: Paint, colors: [3]
 	if arriving := clamp((k - JUMP_ARRIVES) / (1 - JUMP_ARRIVES), 0, 1); arriving > 0 && arriving < 1 {
 		scanlines_draw(list, m.target, arriving, colors[0], stroke)
 	}
+}
+
+// A beam along `nodes`: a soft glow and a bright core in `color`, from opacity `alpha[0]` at the tail to
+// `alpha[1]` at the head, `width` 0 at its thinnest and 1 at its widest.
+@(private)
+beam_draw :: proc(
+	list: ^render.Draw_List, nodes: []Node, total, stroke: f32, color: render.Color, alpha: [2]f32,
+	width: f32,
+) {
+	glow, core: [render.RIBBON_POINTS_MAX]render.Ribbon_Point
+	for node, i in nodes {
+		f := total > 0 ? node.along / total : 1
+		a := alpha[0] + (alpha[1] - alpha[0]) * f
+		glow[i] = {at = node.at, half_width = (2 + 2 * width) * stroke, color = faded(color, 0.18 * a)}
+		core[i] = {at = node.at, half_width = (0.5 + width) * stroke, color = faded(color, 0.75 * a)}
+	}
+	_ = render.push_ribbon(list, glow[:len(nodes)], stroke)
+	_ = render.push_ribbon(list, core[:len(nodes)])
+}
+
+// The point `along` pixels from the tail of `nodes`.
+@(private)
+node_at :: proc(nodes: []Node, along: f32) -> [2]f32 {
+	for i in 1 ..< len(nodes) {
+		a, b := nodes[i - 1], nodes[i]
+		if along <= b.along {
+			f := b.along > a.along ? (along - a.along) / (b.along - a.along) : 1
+			return a.at + (b.at - a.at) * f
+		}
+	}
+	return nodes[len(nodes) - 1].at
 }
 
 // Three lines across `cell`, spread over most of its height and wider than it at `k` 0, closing in on
