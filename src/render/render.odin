@@ -70,6 +70,23 @@ RECT_FILL_ARC :: u32(5)
 // local to `rect`, and nothing is drawn inside it, so a see-through caster shows what is under it
 // undarkened.
 RECT_FILL_SHADOW :: u32(6)
+// A ribbon: a band through two or more points, as far either side of its line as each point's
+// half-width and in each point's colour, both blending along the line between points. Its ends and
+// joins are round, and where it crosses itself it covers each pixel once, so a translucent ribbon has
+// no darker joins. RECT_FILL_RIBBON is the band, `rect` its bounds and `softness` its edge; the point
+// count is in its fill's upper bits (fill >> 8). The RECT_FILL_RIBBON_POINT instances that follow it
+// hold the points and draw nothing themselves: rect.xy is the point, rect.width its half-width and
+// color its colour, so moving or scaling a draw list moves and scales a ribbon with it. Use push_ribbon.
+RECT_FILL_RIBBON :: u32(7)
+RECT_FILL_RIBBON_POINT :: u32(8)
+// The most points one ribbon has; the shader visits each for every pixel of the ribbon's bounds.
+RIBBON_POINTS_MAX :: 32
+
+Ribbon_Point :: struct {
+	at:         [2]f32,
+	half_width: f32,
+	color:      Color,
+}
 
 // A glyph quad. Coverage glyphs are tinted with color; with GLYPH_COLOR set, the glyph samples the
 // RGBA atlas and color.a only fades it.
@@ -392,6 +409,42 @@ push_arc :: proc(list: ^Draw_List, center: [2]f32, radius, start, sweep, width: 
 			sheen = {extent, extent, start, sweep},
 		},
 	)
+}
+
+// Pushes a ribbon through `points` (see RECT_FILL_RIBBON) with an edge that fades over `softness`
+// pixels. Fewer than two points draw nothing; more than RIBBON_POINTS_MAX is an invalid argument.
+@(require_results)
+push_ribbon :: proc(list: ^Draw_List, points: []Ribbon_Point, softness: f32 = 0) -> Error {
+	if list.error != .None {return list.error}
+	if len(points) < 2 {return .None}
+	if len(points) > RIBBON_POINTS_MAX {
+		list.error = .Invalid_Argument
+		return list.error
+	}
+	assert(len(list.layers) > 0, "push_layer must precede push_ribbon")
+	lo, hi := points[0].at, points[0].at
+	for p in points {
+		lo = {min(lo.x, p.at.x - p.half_width), min(lo.y, p.at.y - p.half_width)}
+		hi = {max(hi.x, p.at.x + p.half_width), max(hi.y, p.at.y + p.half_width)}
+	}
+	if reserve(&list.rects, len(list.rects) + 1 + len(points)) != nil {
+		list.error = .Out_Of_Memory
+		return list.error
+	}
+	append(&list.rects, Rect_Instance {
+		rect = {lo.x, lo.y, hi.x - lo.x, hi.y - lo.y},
+		softness = softness,
+		fill = RECT_FILL_RIBBON | u32(len(points)) << 8,
+	})
+	for p in points {
+		append(&list.rects, Rect_Instance {
+			rect = {p.at.x, p.at.y, p.half_width, p.half_width},
+			color = p.color,
+			fill = RECT_FILL_RIBBON_POINT,
+		})
+	}
+	list.layers[len(list.layers) - 1].rect_count += 1 + len(points)
+	return .None
 }
 
 @(require_results)

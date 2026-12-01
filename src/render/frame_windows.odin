@@ -187,6 +187,8 @@ list_draw_range :: proc(
 	c->PSSetConstantBuffers(0, 1, &d.constants)
 	views := [2]^d3d.IShaderResourceView{d.rects.view, d.glyphs.view}
 	c->VSSetShaderResources(0, len(views), &views[0])
+	// A ribbon's pixels read its points from the rect instances.
+	c->PSSetShaderResources(0, 1, &views[0])
 	atlases := [2]^d3d.IShaderResourceView{d.atlas.view, d.color_atlas.view}
 	c->PSSetShaderResources(2, len(atlases), &atlases[0])
 	c->PSSetSamplers(0, 1, &d.image_sampler)

@@ -533,6 +533,46 @@ segments_and_arcs_draw_round_capped_strokes :: proc(t: ^testing.T) {
 	expect_pixel(t, pixels, 32, 24, 16, {251, 251, 251, 251}, 1)
 }
 
+// A translucent ribbon that folds back over itself covers each pixel once, so the fold is no darker
+// than its arms. A ribbon's width and colour follow its points, and the points draw nothing themselves.
+@(test)
+ribbons_cover_once_and_follow_their_points :: proc(t: ^testing.T) {
+	f, ok := fixture_create(t, 72, 48)
+	if !ok {
+		return
+	}
+	defer fixture_destroy(&f)
+	layer(t, &f.list, {0, 0, 72, 48})
+	half := render.Color{1, 1, 1, 0.5}
+	fold := [?]render.Ribbon_Point {
+		{at = {4, 8}, half_width = 3, color = half},
+		{at = {56, 8}, half_width = 3, color = half},
+		{at = {4, 14}, half_width = 3, color = half},
+	}
+	testing.expect_value(t, render.push_ribbon(&f.list, fold[:]), render.Error.None)
+	taper := [?]render.Ribbon_Point {
+		{at = {4, 30}, half_width = 1, color = {1, 0, 0, 1}},
+		{at = {60, 30}, half_width = 7, color = {0, 0, 1, 1}},
+	}
+	testing.expect_value(t, render.push_ribbon(&f.list, taper[:]), render.Error.None)
+	testing.expect_value(t, len(f.list.rects), 1 + len(fold) + 1 + len(taper))
+	pixels := render_pixels(t, &f)
+	defer delete(pixels)
+	// Inside both arms of the fold: one coverage of half white, not two.
+	expect_pixel(t, pixels, 72, 30, 10, {128, 128, 128, 128}, 2)
+	// Thin at its start, wide at its end. Pixels read back blue, green, red, alpha.
+	expect_pixel(t, pixels, 72, 8, 33, {})
+	expect_pixel(t, pixels, 72, 52, 35, {221, 0, 34, 255}, 4)
+	// Halfway, half red and half blue.
+	expect_pixel(t, pixels, 72, 32, 30, {130, 0, 125, 255}, 3)
+	// The last point's instance would cover (60..67, 30..37) if it drew; the round end does not reach.
+	expect_pixel(t, pixels, 72, 66, 36, {})
+
+	// Too many points refuse the whole list.
+	many: [render.RIBBON_POINTS_MAX + 1]render.Ribbon_Point
+	testing.expect_value(t, render.push_ribbon(&f.list, many[:]), render.Error.Invalid_Argument)
+}
+
 @(test)
 backdrop_blur_softens_what_is_under_its_clip_only :: proc(t: ^testing.T) {
 	f, ok := fixture_create(t, 32, 16)

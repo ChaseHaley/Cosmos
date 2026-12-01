@@ -56,6 +56,8 @@ struct Vertex {
     float2 texel : TEXCOORD3;
     nointerpolation float3 extra : TEXCOORD5;
     nointerpolation float4 sheen : TEXCOORD6;
+    // The rect instance's index in `rects`: a ribbon reads its points from the instances after it.
+    nointerpolation uint index : TEXCOORD7;
 };
 
 float2 corner(uint id) {
@@ -68,9 +70,14 @@ float4 clip_position(float2 p) {
 
 Vertex rect_vs(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
     RectInstance r = rects[rect_start + instance];
+    Vertex o = (Vertex)0;
+    // A ribbon's points are data for the ribbon before them, never drawn: off screen.
+    if ((r.fill & 255) == RECT_FILL_RIBBON_POINT) {
+        o.position = float4(-2, -2, 0, 1);
+        return o;
+    }
     float pad = r.softness + 0.5;
     float2 p = r.rect.xy - pad + corner(vertex) * (r.rect.zw + 2 * pad);
-    Vertex o = (Vertex)0;
     o.position = clip_position(p);
     o.local = p - r.rect.xy;
     o.rect = r.rect;
@@ -79,6 +86,7 @@ Vertex rect_vs(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
     o.extra.x = r.stroke;
     o.flags = r.fill;
     o.sheen = r.sheen;
+    o.index = rect_start + instance;
     return o;
 }
 
@@ -112,7 +120,32 @@ float arc_distance(float2 p, float4 s, float radius) {
     return min(length(p - e0), length(p - e1));
 }
 
+// The ribbon's own instance is rects[index]; its `count` points follow. The band's distance at `p` is
+// the least over its segments of the distance to the segment less the half-width there, which is one
+// union, so overlapping segments cover once; the colour is the nearest segment's, between its points.
+float4 ribbon_ps(Vertex i) {
+    uint count = i.flags >> 8;
+    float2 p = i.position.xy;
+    RectInstance a = rects[i.index + 1];
+    float best = 1e30;
+    float4 color = a.color;
+    [loop] for (uint k = 1; k < count; k++) {
+        RectInstance b = rects[i.index + 1 + k];
+        float2 pa = p - a.rect.xy, ba = b.rect.xy - a.rect.xy;
+        float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-6));
+        float d = length(pa - ba * h) - lerp(a.rect.z, b.rect.z, h);
+        if (d < best) {
+            best = d;
+            color = lerp(a.color, b.color, h);
+        }
+        a = b;
+    }
+    float alpha = saturate(0.5 - best / max(1, 2 * i.edge.y)) * color.a * clip_coverage(i.position.xy);
+    return float4(color.rgb * alpha, alpha);
+}
+
 float4 rect_ps(Vertex i) : SV_Target {
+    if ((i.flags & 255) == RECT_FILL_RIBBON) return ribbon_ps(i);
     if (i.flags == RECT_FILL_SEGMENT || i.flags == RECT_FILL_ARC) {
         float d = i.flags == RECT_FILL_SEGMENT ? segment_distance(i.local, i.sheen.xy, i.sheen.zw)
                                                : arc_distance(i.local, i.sheen, i.edge.x);
