@@ -51,6 +51,20 @@ panel_draw :: proc(list: ^render.Draw_List, panel: Panel, theme: Theme) -> rende
 		}
 		if render.push_rect(list, border) != .None {return .Out_Of_Memory}
 	}
+	glass := theme.glass_blur > 0
+	previous: render.Layer
+	if glass {
+		previous = list.layers[len(list.layers) - 1]
+		if render.push_backdrop_blur(
+			list,
+			panel.rect,
+			theme.glass_blur * scale,
+			panel.radius,
+			theme.glass_saturate,
+		) != .None {
+			return .Out_Of_Memory
+		}
+	}
 	surface := render.Rect_Instance {
 		rect   = panel.rect,
 		color  = theme.surface,
@@ -65,6 +79,10 @@ panel_draw :: proc(list: ^render.Draw_List, panel: Panel, theme: Theme) -> rende
 			stroke = scale,
 		}
 		if render.push_rect(list, stroke) != .None {return .Out_Of_Memory}
+	}
+	// The surface's own layer ends here; the caller's content resumes in a copy of its layer.
+	if glass {
+		if render.push_layer(list, previous.clip, previous.radius) != .None {return .Out_Of_Memory}
 	}
 	return .None
 }

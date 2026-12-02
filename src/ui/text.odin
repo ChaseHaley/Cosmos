@@ -33,6 +33,10 @@ Theme :: struct {
 	rim:        render.Color,
 	hover_edge: render.Color,
 	hover_lift, hover_gloss: f32,
+	// Frosted glass for floating surfaces: with `glass_blur` (points) above zero, panel_draw blurs
+	// what is under a panel and fills it with `surface`, which a glass app makes translucent.
+	// `glass_saturate` strengthens the colours under it; zero draws panels as they always have.
+	glass_blur, glass_saturate: f32,
 }
 
 // Selawik is Microsoft's open substitute for Segoe UI, for a font system without the installed fonts.
