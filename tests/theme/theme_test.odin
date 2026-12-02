@@ -168,3 +168,167 @@ the_light_default_is_the_bundled_light_theme :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found, "studio-light is not bundled")
 }
+
+@(test)
+glass_files_parse_what_they_set :: proc(t: ^testing.T) {
+	full, issue := theme.file_parse(
+		`{"version": 1, "id": "full", "colors": {}, "glass": {"brightness": 40, "softness": 70, "frost": 60}}`,
+	)
+	testing.expect_value(t, issue, "")
+	testing.expect(t, full.glass.on)
+	testing.expect_value(t, full.glass.brightness, 40)
+	testing.expect_value(t, full.glass.softness, 70)
+	testing.expect_value(t, full.glass.frost, 60)
+	expect_set := bit_set[theme.Glass_Field]{.On, .Brightness, .Softness, .Frost}
+	testing.expect(t, full.glass_set == expect_set)
+
+	partial, partial_issue := theme.file_parse(
+		`{"version": 1, "id": "partial", "colors": {}, "glass": {"frost": 60}}`,
+	)
+	testing.expect_value(t, partial_issue, "")
+	testing.expect(t, partial.glass.on)
+	testing.expect(t, .On in partial.glass_set && .Frost in partial.glass_set)
+	testing.expect(t, .Brightness not_in partial.glass_set && .Softness not_in partial.glass_set)
+	testing.expect_value(t, partial.glass.frost, 60)
+	testing.expect_value(t, partial.glass.brightness, theme.GLASS_BRIGHTNESS_DEFAULT)
+	testing.expect_value(t, partial.glass.softness, theme.GLASS_SOFTNESS_DEFAULT)
+
+	off, off_issue := theme.file_parse(
+		`{"version": 1, "id": "off", "colors": {}, "glass": false}`,
+	)
+	testing.expect_value(t, off_issue, "")
+	testing.expect(t, !off.glass.on)
+	testing.expect(t, off.glass_set == bit_set[theme.Glass_Field]{.On})
+
+	none, none_issue := theme.file_parse(`{"version": 1, "id": "none", "colors": {}}`)
+	testing.expect_value(t, none_issue, "")
+	testing.expect(t, !none.glass.on)
+	testing.expect(t, card(none.glass_set) == 0)
+}
+
+@(test)
+glass_refuses_what_it_cannot_read :: proc(t: ^testing.T) {
+	forms := []string {
+		`true`,
+		`5`,
+		`"on"`,
+		`{"brightness": 101}`,
+		`{"softness": -1}`,
+		`{"frost": 9}`,
+		`{"frost": 101}`,
+		`{"brightness": 55.5}`,
+		`{"frost": "35"}`,
+		`{"gloss": 35}`,
+	}
+	for form in forms {
+		text := strings.concatenate(
+			[]string{`{"version": 1, "id": "bad", "colors": {}, "glass": `, form, "}"},
+			context.temp_allocator,
+		)
+		_, issue := theme.file_parse(text)
+		testing.expect(t, issue != "", form)
+	}
+}
+
+@(test)
+glass_flows_down_the_base_chain :: proc(t: ^testing.T) {
+	base := theme.Layer {
+		id = "base-glass",
+	}
+	base.glass = theme.Glass{on = true, brightness = 70, softness = 80, frost = 50}
+	base.glass_set = {.On, .Brightness, .Softness, .Frost}
+	child := theme.Layer {
+		id   = "child",
+		base = "base-glass",
+	}
+	child.glass.frost = 20
+	child.glass_set = {.Frost}
+	layers := []theme.Layer{base, child}
+	resolved := theme.resolve(layers, &layers[1])
+	testing.expect(t, resolved.glass.on)
+	testing.expect_value(t, resolved.glass.brightness, 70)
+	testing.expect_value(t, resolved.glass.softness, 80)
+	testing.expect_value(t, resolved.glass.frost, 20)
+
+	off := theme.Layer {
+		id   = "off",
+		base = "base-glass",
+	}
+	off.glass_set = {.On}
+	layers = []theme.Layer{base, off}
+	resolved = theme.resolve(layers, &layers[1])
+	testing.expect(t, !resolved.glass.on)
+
+	plain := theme.Layer {
+		id = "plain",
+	}
+	resolved = theme.resolve(nil, &plain)
+	testing.expect(t, !resolved.glass.on)
+	testing.expect_value(t, resolved.glass.brightness, theme.GLASS_BRIGHTNESS_DEFAULT)
+	testing.expect_value(t, resolved.glass.softness, theme.GLASS_SOFTNESS_DEFAULT)
+	testing.expect_value(t, resolved.glass.frost, theme.GLASS_FROST_DEFAULT)
+}
+
+@(test)
+a_written_file_carries_glass :: proc(t: ^testing.T) {
+	layer, issue := theme.file_parse(
+		`{"version": 1, "id": "glass-write", "colors": {},` +
+		`"glass": {"brightness": 45, "softness": 65, "frost": 25}}`,
+	)
+	testing.expect_value(t, issue, "")
+	resolved := theme.resolve(nil, &layer)
+	text, ok := theme.file_text("glass-write", resolved)
+	testing.expect(t, ok)
+	defer delete(text)
+	written, written_issue := theme.file_parse(text)
+	testing.expect_value(t, written_issue, "")
+	testing.expect(t, written.glass.on)
+	testing.expect_value(t, written.glass.brightness, 45)
+	testing.expect_value(t, written.glass.softness, 65)
+	testing.expect_value(t, written.glass.frost, 25)
+
+	off := theme.Layer {
+		id = "off-glass",
+	}
+	off.glass_set = {.On}
+	off_text, off_ok := theme.file_text(
+		"off-glass",
+		theme.resolve(nil, &off),
+		glass = off.glass,
+		glass_set = off.glass_set,
+	)
+	testing.expect(t, off_ok)
+	defer delete(off_text)
+	testing.expect(t, strings.contains(off_text, "\"glass\": false"))
+	off_written, off_issue := theme.file_parse(off_text)
+	testing.expect_value(t, off_issue, "")
+	testing.expect(t, !off_written.glass.on)
+	testing.expect(t, off_written.glass_set == bit_set[theme.Glass_Field]{.On})
+
+	plain_text, plain_ok := theme.file_text("plain", theme.default())
+	testing.expect(t, plain_ok)
+	defer delete(plain_text)
+	testing.expect(t, !strings.contains(plain_text, "\"glass\""))
+}
+
+@(test)
+the_studio_glass_theme_is_bundled :: proc(t: ^testing.T) {
+	found := false
+	for file in testkit.BUNDLED_THEMES {
+		if file.name != "studio-glass.theme.json" {continue}
+		found = true
+		layer, issue := theme.file_parse(string(file.data))
+		testing.expect_value(t, issue, "")
+		testing.expect_value(t, layer.id, "studio-glass")
+		testing.expect_value(t, layer.name, "Studio Glass")
+		testing.expect(t, layer.glass.on)
+		testing.expect_value(t, layer.glass.brightness, theme.GLASS_BRIGHTNESS_DEFAULT)
+		testing.expect_value(t, layer.glass.softness, theme.GLASS_SOFTNESS_DEFAULT)
+		testing.expect_value(t, layer.glass.frost, theme.GLASS_FROST_DEFAULT)
+		resolved := theme.resolve(nil, &layer)
+		testing.expect(t, resolved.glass.on)
+		testing.expect_value(t, resolved.colors[.Accent], resolved.colors[.Text])
+		testing.expect_value(t, resolved.colors[.Accent_Text], resolved.colors[.Window])
+	}
+	testing.expect(t, found, "studio-glass is not bundled")
+}

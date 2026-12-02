@@ -18,6 +18,7 @@ Field :: enum {
 	Description,
 	Base,
 	Neovim,
+	Glass,
 	Colors,
 }
 
@@ -27,6 +28,8 @@ Field_Kind :: enum {
 	Version,
 	// The neovim object, checked by neovim_parse.
 	Neovim,
+	// The glass object or false, checked by glass_parse.
+	Glass,
 	// The colors object, checked token by token.
 	Colors,
 }
@@ -48,6 +51,7 @@ FIELDS := [Field]Field_Info {
 	.Description = {key = "description", kind = .String},
 	.Base        = {key = "base", kind = .String},
 	.Neovim      = {key = "neovim", kind = .Neovim},
+	.Glass       = {key = "glass", kind = .Glass},
 	.Colors      = {key = "colors", kind = .Colors, required = true},
 }
 
@@ -55,6 +59,54 @@ FIELDS := [Field]Field_Info {
 field_find :: proc(key: string) -> (Field_Info, bool) {
 	for info in FIELDS {if info.key == key {return info, true}}
 	return {}, false
+}
+
+// Reads the `glass` property of a theme file: an object that turns glass on and sets the levels it
+// lists, or false that turns it off over a glass base. `set` names the fields the property sets, so
+// the others come from the base chain; `issue` is temporary.
+@(private, require_results)
+glass_parse :: proc(value: json.Value) -> (glass: Glass, set: bit_set[Glass_Field], issue: string) {
+	if flag, is_flag := value.(json.Boolean); is_flag {
+		if flag {return {}, {}, "Glass must be an object or false."}
+		return Glass{}, bit_set[Glass_Field]{.On}, ""
+	}
+	object, is_object := value.(json.Object)
+	if !is_object {return {}, {}, "Glass must be an object or false."}
+	glass = GLASS_DEFAULTS
+	glass.on = true
+	set = {.On}
+	for key, entry in object {
+		low, high := 0, 100
+		switch key {
+		case "brightness":
+			glass.brightness, issue = glass_level(entry, key, low, high)
+			if issue == "" {set += {.Brightness}}
+		case "softness":
+			glass.softness, issue = glass_level(entry, key, low, high)
+			if issue == "" {set += {.Softness}}
+		case "frost":
+			low = 10
+			glass.frost, issue = glass_level(entry, key, low, high)
+			if issue == "" {set += {.Frost}}
+		case:
+			return {}, {}, fmt.tprintf("Unknown glass field: %s", key)
+		}
+		if issue != "" {return {}, {}, issue}
+	}
+	return
+}
+
+// One glass level, a whole percent within `low`..`high`; anything else is an issue.
+@(private, require_results)
+glass_level :: proc(value: json.Value, key: string, low, high: int) -> (level: int, issue: string) {
+	number, is_number := value.(json.Float)
+	if !is_number {return 0, fmt.tprintf("Glass %s must be a whole number.", key)}
+	if number < f64(low) || number > f64(high) {
+		return 0, fmt.tprintf("Glass %s must be between %d and %d.", key, low, high)
+	}
+	level = int(number)
+	if number != f64(level) {return 0, fmt.tprintf("Glass %s must be a whole number.", key)}
+	return
 }
 
 @(require_results)
@@ -94,7 +146,7 @@ file_parse :: proc(text: string) -> (theme: Layer, issue: string) {
 			if version, ok := entry.(json.Float); !ok || version != 1 {
 				return {}, "Expected theme version 1."
 			}
-		case .Colors, .Neovim:
+		case .Colors, .Neovim, .Glass:
 		}
 	}
 	id, id_ok := object["id"].(json.String)
@@ -139,6 +191,11 @@ file_parse :: proc(text: string) -> (theme: Layer, issue: string) {
 		if neovim_issue != "" {return {}, neovim_issue}
 		theme.neovim = neovim_theme
 	}
+	if glass, has_glass := object["glass"]; has_glass {
+		parsed, set, glass_issue := glass_parse(glass)
+		if glass_issue != "" {return {}, glass_issue}
+		theme.glass, theme.glass_set = parsed, set
+	}
 	// The caller consumes these temporary IDs before the next scratch reset.
 	cloned, clone_error := strings.clone(string(id), context.temp_allocator)
 	if clone_error != nil {return {}, "Could not allocate theme ID."}
@@ -155,9 +212,29 @@ bundled_directory :: proc() -> string {
 	return fmt.tprintf("%s/themes", path)
 }
 
+// The glass property at the top level: the object when the theme has glass on, false when a layer sets
+// glass off over a glass base, and nothing when a complete file has no glass, since without a base it
+// cannot inherit any.
+@(private, require_results)
+glass_write :: proc(b: ^strings.Builder, glass: Glass, set: bit_set[Glass_Field]) -> bool {
+	if glass.on {
+		return write_parts(
+			b,
+			"  \"glass\": {\n",
+			fmt.tprintf("    \"brightness\": %d,\n", glass.brightness),
+			fmt.tprintf("    \"softness\": %d,\n", glass.softness),
+			fmt.tprintf("    \"frost\": %d\n", glass.frost),
+			"  },\n",
+		) == nil
+	}
+	if .On in set {return write_parts(b, "  \"glass\": false,\n") == nil}
+	return true
+}
+
 // A complete theme file: every color of `theme` in token order, so it needs no base. A color that
 // follows another is written as that color's key. Empty metadata is left out, and so is `neovim`
-// without a colorscheme.
+// without a colorscheme. `glass` and `glass_set` are a layer's glass when the caller has one; without
+// them the resolved theme's own glass is written when it is on.
 @(require_results)
 file_text :: proc(
 	id: string,
@@ -165,6 +242,8 @@ file_text :: proc(
 	name := "",
 	description := "",
 	neovim := Neovim{},
+	glass: Maybe(Glass) = nil,
+	glass_set: bit_set[Glass_Field] = {},
 	allocator := context.allocator,
 ) -> (
 	string,
@@ -181,6 +260,9 @@ file_text :: proc(
 		return "", false
 	}
 	if !neovim_write(&builder, neovim) {return "", false}
+	layer_glass := theme.glass
+	if given, has_glass := glass.?; has_glass {layer_glass = given}
+	if !glass_write(&builder, layer_glass, glass_set) {return "", false}
 	if write_parts(&builder, "  \"colors\": {\n") != nil {return "", false}
 	for info, token in TOKENS {
 		separator := token == max(Token) ? "\n" : ",\n"

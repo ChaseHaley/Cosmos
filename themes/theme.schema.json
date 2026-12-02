@@ -27,6 +27,21 @@
         "background": {"enum": ["dark", "light"], "description": "The 'background' the colorscheme needs; absent, the theme's own light or dark applies."}
       }
     },
+    "glass": {
+      "description": "Draw the interface frosted over the desktop wallpaper. The object turns glass on and sets its levels in percent; false turns it off over a glass base.",
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "brightness": {"type": "integer", "minimum": 0, "maximum": 100},
+            "softness": {"type": "integer", "minimum": 0, "maximum": 100},
+            "frost": {"type": "integer", "minimum": 10, "maximum": 100}
+          }
+        },
+        {"const": false}
+      ]
+    },
     "colors": {
       "type": "object",
       "additionalProperties": false,

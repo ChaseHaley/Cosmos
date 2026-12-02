@@ -523,14 +523,33 @@ TOKENS :: [Token]Token_Info {
 	.Palette_15 = {"palette.15", "ANSI bright white", "ANSI palette color 15.", .Opaque},
 }
 
+// A theme's glass: whether AIODev-family apps draw it frosted over the desktop wallpaper, and its
+// levels in percent.
+Glass :: struct {
+	on:                          bool,
+	brightness, softness, frost: int, // 0..100, 0..100, 10..100
+}
+GLASS_BRIGHTNESS_DEFAULT :: 55
+GLASS_SOFTNESS_DEFAULT :: 100
+GLASS_FROST_DEFAULT :: 35
+Glass_Field :: enum u8 {On, Brightness, Softness, Frost}
+
+@(private) GLASS_DEFAULTS :: Glass {
+	brightness = GLASS_BRIGHTNESS_DEFAULT,
+	softness   = GLASS_SOFTNESS_DEFAULT,
+	frost      = GLASS_FROST_DEFAULT,
+}
+
 // A resolved theme. `light` follows the window background and `terminal_light` the shell
 // background, so a custom theme needs no separate mode. A color in `linked` follows the color
-// `target` names; its entry in `colors` already holds the color it ends at.
+// `target` names; its entry in `colors` already holds the color it ends at. `glass` is the whole
+// chain's glass, off unless some layer turns it on.
 Theme :: struct {
 	colors:                [Token]Color,
 	linked:                bit_set[Token],
 	target:                [Token]Token,
 	light, terminal_light: bool,
+	glass:                 Glass,
 }
 
 // A theme from a file or the settings file: the colors it sets over its base, another theme's ID.
@@ -539,7 +558,8 @@ Theme :: struct {
 // reported like any duplicate key. `external` marks a theme file, the only kind that can name a
 // Neovim colorscheme; a base never passes its `neovim` on, since changed colors no longer match it. A
 // color in `linked` holds no color of its own: it follows the color `target` names, wherever that ends
-// up in the resolved theme.
+// up in the resolved theme. `glass_set` names the glass fields the layer sets; the unset ones come from
+// its base chain.
 Layer :: struct {
 	id, base, name:     string,
 	colors:             [Token]Color,
@@ -549,6 +569,8 @@ Layer :: struct {
 	base_set, name_set: bool,
 	external:           bool,
 	neovim:             Neovim,
+	glass:              Glass,
+	glass_set:          bit_set[Glass_Field],
 }
 
 token_find :: proc(key: string) -> (Token, bool) {
@@ -601,10 +623,28 @@ resolve_checked :: proc(themes: []Layer, c: ^Layer) -> (t: Theme, loop: string) 
 			t.linked -= {token}
 			if token in layer.linked {t.linked += {token}; t.target[token] = layer.target[token]}
 		}
+		glass_apply(&t.glass, layer)
 	}
 	loop = links_resolve(&t)
 	finish(&t)
 	return
+}
+
+// Takes the glass fields `layer` sets over `g`; nearest last, so a child wins.
+@(private)
+glass_apply :: proc(g: ^Glass, layer: ^Layer) {
+	for field in layer.glass_set {
+		switch field {
+		case .On:
+			g.on = layer.glass.on
+		case .Brightness:
+			g.brightness = layer.glass.brightness
+		case .Softness:
+			g.softness = layer.glass.softness
+		case .Frost:
+			g.frost = layer.glass.frost
+		}
+	}
 }
 
 // Gives every followed color the color it ends at, once, so nothing follows a link per frame. A color
@@ -753,6 +793,7 @@ default :: proc(dark := true) -> Theme {
 	assert(complete, "invalid default theme")
 	t := Theme {
 		colors = file.colors,
+		glass  = GLASS_DEFAULTS,
 	}
 	default_links(&t)
 	_ = links_resolve(&t)

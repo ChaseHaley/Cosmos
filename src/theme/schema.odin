@@ -87,6 +87,25 @@ field_schema :: proc(builder: ^strings.Builder, field: Field) -> bool {
       }
     }`,
 		) == nil
+	case .Glass:
+		return write_parts(
+			builder,
+			`{
+      "description": "Draw the interface frosted over the desktop wallpaper. The object turns glass on and sets its levels in percent; false turns it off over a glass base.",
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "brightness": {"type": "integer", "minimum": 0, "maximum": 100},
+            "softness": {"type": "integer", "minimum": 0, "maximum": 100},
+            "frost": {"type": "integer", "minimum": 10, "maximum": 100}
+          }
+        },
+        {"const": false}
+      ]
+    }`,
+		) == nil
 	case .Colors:
 		if write_parts(builder, `{
       "type": "object",
