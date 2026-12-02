@@ -60,6 +60,7 @@ DWM_THUMBNAIL_PROPERTIES :: struct #packed {
 @(default_calling_convention = "system")
 foreign dwmapi {
 	DwmDefWindowProc :: proc(hwnd: w.HWND, message: w.UINT, wp: w.WPARAM, lp: w.LPARAM, result: ^w.LRESULT) -> w.BOOL ---
+	DwmFlush :: proc() -> w.HRESULT ---
 	DwmRegisterThumbnail :: proc(destination, source: w.HWND, thumbnail: ^w.HANDLE) -> w.HRESULT ---
 	DwmUnregisterThumbnail :: proc(thumbnail: w.HANDLE) -> w.HRESULT ---
 	DwmUpdateThumbnailProperties :: proc(thumbnail: w.HANDLE, properties: ^DWM_THUMBNAIL_PROPERTIES) -> w.HRESULT ---

@@ -80,8 +80,16 @@ scoped_scissor :: proc(clip: Rect, width, height: f32) -> d3d.RECT {
 	}
 }
 
+// Draws `list` into `s` and presents it. `immediate` uses sync interval 0 (DWM mailbox) so a live
+// window move or resize never holds an older position hostage for an extra vblank.
 @(require_results)
-frame_render :: proc(d: ^Device, s: ^Surface, list: ^Draw_List, clear: Color) -> Error {
+frame_render :: proc(
+	d: ^Device,
+	s: ^Surface,
+	list: ^Draw_List,
+	clear: Color,
+	immediate := false,
+) -> Error {
 	assert(s.owner == d)
 	d.image_frame += 1
 	if err := list_draw_range(d, s.target, s.width, s.height, list, 0, len(list.layers), clear, true);
@@ -91,7 +99,8 @@ frame_render :: proc(d: ^Device, s: ^Surface, list: ^Draw_List, clear: Color) ->
 		s.rendered += 1
 		return .None
 	}
-	return checked(d, s.chain->Present(1, {}), "Present", .Surface_Failed)
+	interval := u32(0) if immediate else u32(1)
+	return checked(d, s.chain->Present(interval, {}), "Present", .Surface_Failed)
 }
 
 // Draws layers `[0:base_end]` of `list` into `s` without presenting, after uploading the frame's
@@ -136,14 +145,15 @@ frame_render_overlay :: proc(
 
 // Finishes a frame started by frame_render_base: evicts idle images and presents `s`.
 @(require_results)
-frame_present :: proc(d: ^Device, s: ^Surface) -> Error {
+frame_present :: proc(d: ^Device, s: ^Surface, immediate := false) -> Error {
 	assert(s.owner == d)
 	images_evict(d)
 	if s.chain == nil {
 		s.rendered += 1
 		return .None
 	}
-	return checked(d, s.chain->Present(1, {}), "Present", .Surface_Failed)
+	interval := u32(0) if immediate else u32(1)
+	return checked(d, s.chain->Present(interval, {}), "Present", .Surface_Failed)
 }
 
 // Draws `list` into `target`, a width x height render target cleared to `clear` first.

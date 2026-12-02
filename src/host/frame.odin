@@ -65,10 +65,21 @@ frame_wait :: proc(p: ^platform.Platform, waits: ^Frame_Waits, timeout_ms: u32) 
 
 // Starts a window's frame: waits up to `timeout_ms` for room in the swap chain, then predicts when the
 // frame will show, which is the time the frame's motion samples. False when the swap chain has no room yet.
-frame_begin :: proc(surface: ^render.Surface, now: time.Tick, timeout_ms: u32) -> (
+// With `immediate`, skips waiting before drawing (draining any signaled swap-chain tokens instead) so a
+// live move/resize frame renders and presents immediately before synchronizing to the compositor clock.
+frame_begin :: proc(
+	surface: ^render.Surface,
+	now: time.Tick,
+	timeout_ms: u32,
+	immediate := false,
+) -> (
 	frame: render.Frame_Time,
 	ready: bool,
 ) {
+	if immediate {
+		render.frame_acquire_immediate(surface)
+		return render.frame_predict(surface, now), true
+	}
 	acquired, err := render.frame_acquire(surface, timeout_ms)
 	if err == .Wait_Failed {log.error("waiting for the swap chain failed")}
 	if !acquired {return {}, false}

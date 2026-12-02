@@ -120,6 +120,18 @@ frame_acquire :: proc(s: ^Surface, timeout_ms: u32) -> (ready: bool, err: Error)
 	}
 }
 
+// Drains any already-signaled frame tokens from the swap chain's waitable object without blocking,
+// for live move/resize frames that present with sync interval 0 and synchronize to the compositor
+// clock afterwards.
+frame_acquire_immediate :: proc(s: ^Surface) {
+	if s.waitable != nil {
+		drained := false
+		for win.WaitForSingleObject(s.waitable, 0) == win.WAIT_OBJECT_0 {drained = true}
+		if drained {frame_clock_sample(s)}
+	}
+	s.clock.acquired = true
+}
+
 // The handle that signals when the swap chain has room for a frame, for the main loop to wait on
 // beside its messages; nil when the surface needs no wait.
 frame_waitable :: proc(s: ^Surface) -> rawptr {

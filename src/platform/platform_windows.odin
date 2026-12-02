@@ -49,6 +49,9 @@ when !HEADLESS {
 		// While the user drags the window's edge or caption, Windows runs its own message loop inside
 		// DispatchMessageW, and the app's loop runs only when the window procedure calls back into it.
 		size_moving:                      bool,
+		// True while DefWindowProcW is forwarding WM_WINDOWPOSCHANGED into WM_MOVE/WM_SIZE so a combined
+		// move+resize ticks once instead of twice.
+		pos_changing:                     bool,
 		buttons:                          u8,
 		high_surrogate:                   u16,
 		previous_move:                    input.Mouse_Move_Event,
@@ -446,29 +449,32 @@ when !HEADLESS {
 		}
 		// A modal loop inside DispatchMessageW, a frame drag or the tray menu, runs the app's tick, which
 		// polls and swaps the queues, so the queue being filled is looked up afresh rather than held across
-		// a dispatch.
-		message: w.MSG
-		for queue_has_room(&p.queues[p.write_queue]) && bool(w.PeekMessageW(&message, nil, 0, 0, w.PM_REMOVE)) {
-			owned := message.hwnd == p.host.hwnd
-			for window in p.windows {
-				if window.hwnd == message.hwnd {
-					owned = true
-					break
+		// a dispatch. Inside a modal tick, leave Windows' modal loop to pump its own messages so drag
+		// mouse moves and button releases are not stolen out from under it.
+		if !p.modal_ticking {
+			message: w.MSG
+			for queue_has_room(&p.queues[p.write_queue]) && bool(w.PeekMessageW(&message, nil, 0, 0, w.PM_REMOVE)) {
+				owned := message.hwnd == p.host.hwnd
+				for window in p.windows {
+					if window.hwnd == message.hwnd {
+						owned = true
+						break
+					}
 				}
-			}
-			if owned && message.message >= w.WM_KEYFIRST && message.message <= w.WM_KEYLAST {
-				state := (^Window)(uintptr(w.GetWindowLongPtrW(message.hwnd, w.GWLP_USERDATA)))
-				if state == nil {
-					log.errorf("GetWindowLongPtrW(userdata) failed: %d", w.GetLastError())
-					p.error = .Os
-					continue
+				if owned && message.message >= w.WM_KEYFIRST && message.message <= w.WM_KEYLAST {
+					state := (^Window)(uintptr(w.GetWindowLongPtrW(message.hwnd, w.GWLP_USERDATA)))
+					if state == nil {
+						log.errorf("GetWindowLongPtrW(userdata) failed: %d", w.GetLastError())
+						p.error = .Os
+						continue
+					}
+					pump_key(p, state, &message)
+				} else {
+					// Child windows such as WebView2 rely on TranslateMessage to receive WM_CHAR.
+					w.TranslateMessage(&message)
+					// DispatchMessage's result belongs to the window procedure, not GetLastError.
+					w.DispatchMessageW(&message)
 				}
-				pump_key(p, state, &message)
-			} else {
-				// Child windows such as WebView2 rely on TranslateMessage to receive WM_CHAR.
-				w.TranslateMessage(&message)
-				// DispatchMessage's result belongs to the window procedure, not GetLastError.
-				w.DispatchMessageW(&message)
 			}
 		}
 		q := &p.queues[p.write_queue]
@@ -1184,6 +1190,27 @@ when !HEADLESS {
 		p.modal_callback, p.modal_user = callback, user
 	}
 
+	// Waits for the next DWM compositor tick so a move/resize frame presented during WM_WINDOWPOSCHANGED
+	// is latched by DWM alongside the window's new screen coordinates before Windows moves it again.
+	// Uses DCompositionWaitForCompositorClock on Windows 11+ and falls back to DwmFlush on Windows 10.
+	@(private)
+	compositor_wait :: proc() {
+		Wait_Proc :: #type proc "system" (count: w.UINT, handles: [^]w.HANDLE, timeout_ms: w.DWORD) -> w.DWORD
+		@(static) wait_proc: Wait_Proc
+		@(static) loaded: bool
+		if !loaded {
+			loaded = true
+			if module := w.LoadLibraryW(w.L("dcomp.dll")); module != nil {
+				wait_proc = auto_cast w.GetProcAddress(module, "DCompositionWaitForCompositorClock")
+			}
+		}
+		if wait_proc != nil {
+			_ = wait_proc(0, nil, 25)
+			return
+		}
+		_ = DwmFlush()
+	}
+
 	// Runs the app's loop from inside a modal loop, never inside itself. The modal loop's caller may read
 	// GetLastError when the loop returns, as tray_popup does, so the tick leaves it as it found it.
 	@(private)
@@ -1368,11 +1395,24 @@ when !HEADLESS {
 				enqueue(p, Focus_Event{window.id, false})
 			}
 			return w.DefWindowProcW(hwnd, message, wp, lp)
+		case w.WM_WINDOWPOSCHANGED:
+			pos := (^w.WINDOWPOS)(uintptr(lp))
+			moved_or_sized :=
+				(pos.flags & (w.SWP_NOMOVE | w.SWP_NOSIZE)) != (w.SWP_NOMOVE | w.SWP_NOSIZE)
+			if window.size_moving && moved_or_sized {
+				window.pos_changing = true
+				res := w.DefWindowProcW(hwnd, message, wp, lp)
+				window.pos_changing = false
+				modal_tick(p)
+				compositor_wait()
+				return res
+			}
+			return w.DefWindowProcW(hwnd, message, wp, lp)
 		case w.WM_MOVE:
 			if window.id != 0 {
 				enqueue(p, Window_Moved_Event{window.id})
 			}
-			if window.size_moving {modal_tick(p)}
+			if window.size_moving && !window.pos_changing {modal_tick(p)}
 			return 0
 		case WEBVIEW_MESSAGE:
 			enqueue(p, Webview_Event{})
@@ -1395,7 +1435,7 @@ when !HEADLESS {
 					},
 				)
 			}
-			if window.size_moving {modal_tick(p)}
+			if window.size_moving && !window.pos_changing {modal_tick(p)}
 			return 0
 		case w.WM_SETTINGCHANGE:
 			enqueue(p, Settings_Event{})
