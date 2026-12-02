@@ -88,6 +88,12 @@ when !HEADLESS {
 		if !os_ok(w.SetWindowPos(window.hwnd, nil, 0, 0, 0, 0, flags), "SetWindowPos(backdrop)") {
 			return window.backdrop_applied, .Os
 		}
+		// DWM only punches through to the system backdrop where the GDI redirection surface is
+		// 0x00000000 (BLACK_BRUSH); repaint it immediately so live switches do not sit over white.
+		if window.backdrop_applied {
+			_ = w.InvalidateRect(window.hwnd, nil, true)
+			_ = w.UpdateWindow(window.hwnd)
+		}
 		return window.backdrop_applied, .None
 	}
 

@@ -709,6 +709,9 @@ when !HEADLESS {
 				),
 				"SetWindowPos(title bar)",
 			)
+			if window.backdrop_applied {
+				_ = w.InvalidateRect(window.hwnd, nil, true)
+			}
 		}
 		width, height, size_error := window_client_size(p, window.id)
 		if size_error != .None {
@@ -1354,8 +1357,25 @@ when !HEADLESS {
 			enqueue(p, Close_Request_Event{window.id})
 			return 0
 		case w.WM_ERASEBKGND:
+			// DWM treats GDI pixels of 0x00000000 (BLACK_BRUSH) as transparent glass when a system
+			// backdrop is active; leaving the default white redirection bitmap hides Mica/Acrylic.
+			if window.backdrop_applied {
+				rc: w.RECT
+				if w.GetClientRect(hwnd, &rc) {
+					_ = w.FillRect(w.HDC(wp), &rc, w.HBRUSH(w.GetStockObject(w.BLACK_BRUSH)))
+				}
+			}
 			return 1
 		case w.WM_PAINT:
+			if window.backdrop_applied {
+				ps: w.PAINTSTRUCT
+				hdc := w.BeginPaint(hwnd, &ps)
+				if hdc != nil {
+					_ = w.FillRect(hdc, &ps.rcPaint, w.HBRUSH(w.GetStockObject(w.BLACK_BRUSH)))
+					w.EndPaint(hwnd, &ps)
+				}
+				return 0
+			}
 			record_os(p, w.ValidateRect(hwnd, nil), "ValidateRect")
 			return 0
 		case w.WM_GETOBJECT:
@@ -1408,6 +1428,10 @@ when !HEADLESS {
 						i32((uintptr(lp) >> 16) & 0xffff),
 					},
 				)
+			}
+			if window.backdrop_applied {
+				_ = w.InvalidateRect(hwnd, nil, true)
+				_ = w.UpdateWindow(hwnd)
 			}
 			if window.size_moving {modal_tick(p)}
 			return 0
