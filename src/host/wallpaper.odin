@@ -11,7 +11,8 @@ WALLPAPER_MAX_EDGE :: i32(2560)
 // can draw frosted wallpaper glass (Clipmos Desktop/Adaptive styles, AIODev) without keeping a CPU
 // copy of the image. Reloads automatically when the window moves to another monitor, the texture is
 // evicted after sitting unused, or the caller calls wallpaper_invalidate (on Wallpaper_Event or device
-// loss).
+// loss). When a live wallpaper app draws the desktop, the wallpaper is a snapshot of its current frame
+// (`live`), taken again whenever the backdrop is invalidated and read by the next sync.
 Wallpaper_Backdrop :: struct {
 	key:           u64,
 	blur_key:      u64,
@@ -24,6 +25,7 @@ Wallpaper_Backdrop :: struct {
 	monitor:       platform.Screen_Rect,
 	loaded:        bool,
 	has_image:     bool,
+	live:          bool,
 	blur_ready:    bool,
 	blur_sigma:    f32,
 	blur_saturate: f32,
@@ -69,6 +71,7 @@ wallpaper_sync :: proc(
 	b.monitor = mon
 	b.bounds = wp.bounds
 	b.position = wp.position
+	b.live = wp.live
 	b.background = {
 		f32(wp.background[0]) / 255,
 		f32(wp.background[1]) / 255,

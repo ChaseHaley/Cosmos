@@ -11,6 +11,7 @@ package platform
 when !HEADLESS {
 	foreign import wallpaper_native {
 		"../../build/native/wallpaper.lib",
+		"system:gdi32.lib",
 		"system:ole32.lib",
 		"system:shell32.lib",
 		"system:windowscodecs.lib",
@@ -29,6 +30,7 @@ when !HEADLESS {
 		path:          [^]u8,
 		path_len:      i32,
 		position:      u8,
+		live:          u8,
 		bg_r:          u8,
 		bg_g:          u8,
 		bg_b:          u8,
@@ -96,6 +98,7 @@ when !HEADLESS {
 			bounds     = {raw.bounds_left, raw.bounds_top, raw.bounds_right, raw.bounds_bottom},
 			position   = Wallpaper_Position(min(raw.position, u8(Wallpaper_Position.Span))),
 			background = {raw.bg_r, raw.bg_g, raw.bg_b},
+			live       = raw.live != 0,
 		}
 		if raw.path != nil && raw.path_len > 0 {
 			copied, err := strings.clone(string(raw.path[:raw.path_len]), allocator)

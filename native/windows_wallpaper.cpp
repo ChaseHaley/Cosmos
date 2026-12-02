@@ -10,7 +10,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <string>
+
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
 
 namespace {
 
@@ -69,6 +74,212 @@ static int64_t rect_overlap_area(const RECT &a, const RECT &b) noexcept {
     int64_t bt = std::min(a.bottom, b.bottom);
     if (r <= l || bt <= t) return 0;
     return (r - l) * (bt - t);
+}
+
+constexpr wchar_t kProgmanClass[] = L"Progman";
+constexpr wchar_t kWorkerWClass[] = L"WorkerW";
+constexpr wchar_t kShellViewClass[] = L"SHELLDLL_DefView";
+
+static bool has_window_class(HWND hwnd, const wchar_t *cls) noexcept {
+    wchar_t actual[64];
+    if (GetClassNameW(hwnd, actual, static_cast<int>(sizeof(actual) / sizeof(actual[0]))) <= 0) {
+        return false;
+    }
+    return std::wcscmp(actual, cls) == 0;
+}
+
+static DWORD window_process_id(HWND hwnd) noexcept {
+    DWORD pid = 0;
+    if (hwnd) GetWindowThreadProcessId(hwnd, &pid);
+    return pid;
+}
+
+struct Host_Search {
+    DWORD shell_pid = 0;
+    HWND found = nullptr;
+};
+
+struct Descendant_Search {
+    DWORD shell_pid = 0;
+    bool found = false;
+};
+
+// Live wallpaper apps draw the desktop themselves, over the wallpaper file Windows has configured, so
+// IDesktopWallpaper reports a picture that is not on screen. They render into a WorkerW the shell
+// leaves below the desktop's own window tree; this finds that WorkerW.
+static BOOL CALLBACK find_foreign_descendant_proc(HWND child, LPARAM param) noexcept {
+    auto *search = reinterpret_cast<Descendant_Search *>(param);
+    if (!IsWindowVisible(child)) return TRUE;
+    DWORD pid = window_process_id(child);
+    if (pid != 0 && pid != search->shell_pid) {
+        search->found = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// EnumChildWindows walks every descendant, so one visible window of another process anywhere below
+// `host` marks it as holding something the shell does not draw.
+static bool has_foreign_visible_descendant(HWND host, DWORD shell_pid) noexcept {
+    if (!IsWindowVisible(host)) return false;
+    Descendant_Search search{shell_pid};
+    EnumChildWindows(host, find_foreign_descendant_proc, reinterpret_cast<LPARAM>(&search));
+    return search.found;
+}
+
+// Windows 11 24H2 and later keep the live wallpaper app's WorkerW as a child of Progman.
+static BOOL CALLBACK find_workerw_child_proc(HWND child, LPARAM param) noexcept {
+    auto *search = reinterpret_cast<Host_Search *>(param);
+    if (!has_window_class(child, kWorkerWClass)) return TRUE;
+    if (has_foreign_visible_descendant(child, search->shell_pid)) {
+        search->found = child;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// Older Windows put the live wallpaper app's WorkerW at top level, behind the WorkerW that holds
+// SHELLDLL_DefView.
+static BOOL CALLBACK find_workerw_top_level_proc(HWND hwnd, LPARAM param) noexcept {
+    auto *search = reinterpret_cast<Host_Search *>(param);
+    if (!has_window_class(hwnd, kWorkerWClass)) return TRUE;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    if (FindWindowExW(hwnd, nullptr, kShellViewClass, nullptr) != nullptr) return TRUE;
+    if (has_foreign_visible_descendant(hwnd, search->shell_pid)) {
+        search->found = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static HWND find_live_wallpaper_host() noexcept {
+    HWND progman = FindWindowW(kProgmanClass, nullptr);
+    Host_Search search{window_process_id(progman), nullptr};
+    if (progman) {
+        EnumChildWindows(progman, find_workerw_child_proc, reinterpret_cast<LPARAM>(&search));
+        if (search.found) return search.found;
+    }
+    EnumWindows(find_workerw_top_level_proc, reinterpret_cast<LPARAM>(&search));
+    return search.found;
+}
+
+// A live wallpaper can paint a frame that happens to be black (a dark scene, or a frame the app has
+// not drawn yet); sampling on a grid tells that apart from a WorkerW that captured as empty.
+static bool region_has_visible_pixel(const uint8_t *src, size_t stride_px, int x, int y, int w,
+                                     int h) noexcept {
+    constexpr int kSamples = 32;
+    int step_x = std::max(1, w / kSamples);
+    int step_y = std::max(1, h / kSamples);
+    for (int py = y; py < y + h; py += step_y) {
+        for (int px = x; px < x + w; px += step_x) {
+            const uint8_t *pixel = src + (static_cast<size_t>(py) * stride_px + px) * 4;
+            if (pixel[0] > 8 || pixel[1] > 8 || pixel[2] > 8) return true;
+        }
+    }
+    return false;
+}
+
+// Copies the BGRA region to opaque RGBA, box-filtering when it shrinks; WIC's Fant is the file-image
+// equivalent, and a box average matches it closely enough for a downscaled backdrop.
+static void sample_region_rgba(const uint8_t *src, size_t stride_px, int src_x, int src_y, int src_w,
+                               int src_h, uint8_t *dst, int dst_w, int dst_h) noexcept {
+    for (int dy = 0; dy < dst_h; ++dy) {
+        int y0 = src_y + static_cast<int>(static_cast<int64_t>(dy) * src_h / dst_h);
+        int y1 = src_y + static_cast<int>(static_cast<int64_t>(dy + 1) * src_h / dst_h);
+        if (y1 <= y0) y1 = y0 + 1;
+        for (int dx = 0; dx < dst_w; ++dx) {
+            int x0 = src_x + static_cast<int>(static_cast<int64_t>(dx) * src_w / dst_w);
+            int x1 = src_x + static_cast<int>(static_cast<int64_t>(dx + 1) * src_w / dst_w);
+            if (x1 <= x0) x1 = x0 + 1;
+            uint64_t r = 0, g = 0, b = 0;
+            uint32_t count = 0;
+            for (int y = y0; y < y1; ++y) {
+                const uint8_t *row = src + (static_cast<size_t>(y) * stride_px + x0) * 4;
+                for (int x = x0; x < x1; ++x, row += 4) {
+                    b += row[0];
+                    g += row[1];
+                    r += row[2];
+                    ++count;
+                }
+            }
+            uint8_t *pixel = dst + (static_cast<size_t>(dy) * dst_w + dx) * 4;
+            pixel[0] = static_cast<uint8_t>(r / count);
+            pixel[1] = static_cast<uint8_t>(g / count);
+            pixel[2] = static_cast<uint8_t>(b / count);
+            pixel[3] = 255;
+        }
+    }
+}
+
+// Captures the live wallpaper host's desktop as the monitor's part of it. The result is a snapshot of
+// the frame drawn when the backdrop loads; wallpaper_sync reads it again after wallpaper_invalidate.
+static bool capture_live_wallpaper(HWND host, const RECT &monitor_rect, int32_t max_edge,
+                                   uint8_t **out_pixels, int32_t *out_w, int32_t *out_h) noexcept {
+    RECT host_rect{};
+    if (!GetWindowRect(host, &host_rect)) return false;
+    const int host_w = host_rect.right - host_rect.left;
+    const int host_h = host_rect.bottom - host_rect.top;
+    if (host_w <= 0 || host_h <= 0) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = host_w;
+    bmi.bmiHeader.biHeight = -host_h; // top-down, so row 0 is the top of the desktop
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HDC mem = CreateCompatibleDC(screen);
+    void *bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen);
+    HGDIOBJ previous = mem && dib ? SelectObject(mem, dib) : nullptr;
+    bool captured = mem && dib && bits && previous && previous != HGDI_ERROR &&
+                    PrintWindow(host, mem, PW_RENDERFULLCONTENT) != FALSE;
+    bool ok = false;
+    if (captured) {
+        // Offset the monitor into the host's capture and clip when the host covers only part of it.
+        int monitor_w = static_cast<int>(monitor_rect.right - monitor_rect.left);
+        int monitor_h = static_cast<int>(monitor_rect.bottom - monitor_rect.top);
+        int sx = static_cast<int>(monitor_rect.left - host_rect.left);
+        int sy = static_cast<int>(monitor_rect.top - host_rect.top);
+        int x0 = std::max(0, sx);
+        int y0 = std::max(0, sy);
+        int x1 = std::min(host_w, sx + monitor_w);
+        int y1 = std::min(host_h, sy + monitor_h);
+        int region_w = x1 - x0;
+        int region_h = y1 - y0;
+        if (region_w > 0 && region_h > 0) {
+            const auto *src = static_cast<const uint8_t *>(bits);
+            const size_t stride_px = static_cast<size_t>(host_w);
+            int dst_w = region_w;
+            int dst_h = region_h;
+            if (max_edge > 0 && (region_w > max_edge || region_h > max_edge)) {
+                double scale = static_cast<double>(max_edge) / std::max(region_w, region_h);
+                dst_w = std::max(1, static_cast<int>(region_w * scale + 0.5));
+                dst_h = std::max(1, static_cast<int>(region_h * scale + 0.5));
+            }
+            uint64_t bytes = static_cast<uint64_t>(dst_w) * static_cast<uint64_t>(dst_h) * 4;
+            if (bytes > 0 && bytes <= 256ULL * 1024ULL * 1024ULL &&
+                region_has_visible_pixel(src, stride_px, x0, y0, region_w, region_h)) {
+                auto *pixels = static_cast<uint8_t *>(std::malloc(static_cast<size_t>(bytes)));
+                if (pixels) {
+                    sample_region_rgba(src, stride_px, x0, y0, region_w, region_h, pixels, dst_w,
+                                       dst_h);
+                    *out_pixels = pixels;
+                    *out_w = static_cast<int32_t>(dst_w);
+                    *out_h = static_cast<int32_t>(dst_h);
+                    ok = true;
+                }
+            }
+        }
+    }
+    if (mem && previous && previous != HGDI_ERROR) SelectObject(mem, previous);
+    if (mem) DeleteDC(mem);
+    if (dib) DeleteObject(dib);
+    return ok;
 }
 
 static bool decode_wic_file(const wchar_t *path, int32_t max_edge, uint8_t **out_pixels,
@@ -159,6 +370,7 @@ struct Cosmos_Wallpaper_Data {
     char *path;
     int32_t path_len;
     uint8_t position;
+    uint8_t live;
     uint8_t bg_r;
     uint8_t bg_g;
     uint8_t bg_b;
@@ -191,6 +403,18 @@ int32_t cosmos_wallpaper_read(HWND hwnd, int32_t max_edge, Cosmos_Wallpaper_Data
     out->bg_r = GetRValue(bg);
     out->bg_g = GetGValue(bg);
     out->bg_b = GetBValue(bg);
+
+    // A live wallpaper app paints the desktop itself, hiding the configured wallpaper file, so capture
+    // its window and return the monitor's part of that snapshot as Stretch so wallpaper_crop maps it
+    // 1:1. Only when no app is found, or the capture is empty or black, does the file path below run.
+    if (HWND live_host = find_live_wallpaper_host()) {
+        if (capture_live_wallpaper(live_host, monitor_rect, max_edge, &out->pixels, &out->width,
+                                   &out->height)) {
+            out->position = static_cast<uint8_t>(DWPOS_STRETCH);
+            out->live = 1;
+            return S_OK;
+        }
+    }
 
     Co_Scope co;
     std::wstring wallpaper_path;

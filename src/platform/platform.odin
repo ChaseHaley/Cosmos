@@ -159,7 +159,9 @@ Wallpaper_Position :: enum u8 {
 }
 // The desktop wallpaper behind a window's monitor: decoded premultiplied RGBA pixels (empty when the
 // desktop uses only a solid color), its dimensions, the placement bounds in virtual-desktop pixels,
-// Windows' placement mode, and the solid desktop background RGB color.
+// Windows' placement mode, and the solid desktop background RGB color. `live` is true when the pixels
+// are a capture of a live wallpaper app's desktop, which draws over the configured wallpaper file; the
+// capture then holds only this monitor, Stretch places it, and `path` is empty.
 Wallpaper :: struct {
 	pixels:     []u8,
 	width:      i32,
@@ -168,6 +170,7 @@ Wallpaper :: struct {
 	path:       string,
 	position:   Wallpaper_Position,
 	background: [3]u8,
+	live:       bool,
 }
 // Frees the pixel buffer and path owned by `wallpaper`.
 wallpaper_destroy :: proc(wallpaper: ^Wallpaper, allocator := context.allocator) {

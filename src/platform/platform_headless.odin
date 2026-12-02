@@ -254,6 +254,7 @@ when HEADLESS {
 			bounds     = w_in.bounds,
 			position   = w_in.position,
 			background = w_in.background,
+			live       = w_in.live,
 		}
 		if len(w_in.pixels) > 0 {
 			pixels := make([]u8, len(w_in.pixels), p.allocator)
@@ -307,6 +308,7 @@ when HEADLESS {
 			bounds     = bounds,
 			position   = p.wallpaper.position,
 			background = p.wallpaper.background,
+			live       = p.wallpaper.live,
 		}
 		if len(p.wallpaper.pixels) > 0 {
 			pixels, err := make([]u8, len(p.wallpaper.pixels), allocator)
