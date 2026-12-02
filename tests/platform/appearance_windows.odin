@@ -1,7 +1,6 @@
 package platform_test
 
 import p "cosmos:platform"
-import "cosmos:render"
 import "core:testing"
 import w "core:sys/windows"
 
@@ -47,47 +46,35 @@ appearance_reads_the_users_settings :: proc(t: ^testing.T) {
 	}
 }
 
-// Hidden windows accept system backdrop changes without failing and host a DirectComposition
-// transparent surface across resizes with slack and settling.
+// A hidden window reports its monitor rect, its screen-space client rect, and the desktop wallpaper
+// for that monitor without opening a visible window.
 @(test)
-window_backdrop_and_transparent_surface :: proc(t: ^testing.T) {
+window_reads_desktop_wallpaper_and_screen_rects :: proc(t: ^testing.T) {
 	platform: p.Platform
-	if !testing.expect_value(t, p.init(&platform, "AIODev.Test.Backdrop"), p.Init_Result.Primary) {return}
+	if !testing.expect_value(t, p.init(&platform, "AIODev.Test.Wallpaper"), p.Init_Result.Primary) {return}
 	defer testing.expect_value(t, p.destroy(&platform), p.Error.None)
-	window, win_err := p.window_create(&platform, {
-		hidden   = true,
-		width    = 160,
-		height   = 100,
-		dark     = true,
-		backdrop = .Mica_Alt,
-	})
+	window, win_err := p.window_create(&platform, {hidden = true, width = 320, height = 200})
 	if !testing.expect_value(t, win_err, p.Error.None) {return}
-	for mode in ([?]p.Window_Backdrop{.Mica, .Acrylic, .None, .Mica_Alt}) {
-		applied, err := p.window_set_backdrop(&platform, window, mode)
-		testing.expect_value(t, err, p.Error.None)
-		if mode == .None {testing.expect(t, !applied)}
-	}
-	_, invalid := p.window_set_backdrop(&platform, 9999, .Mica)
-	testing.expect_value(t, invalid, p.Error.Invalid_Window)
 
-	device, dev_err := render.device_create(.Warp)
-	if !testing.expect_value(t, dev_err, render.Error.None) {return}
-	defer render.device_destroy(device)
-	native := p.window_native_handle(&platform, window)
-	surface, surf_err := render.surface_create(device, native, 160, 100, transparent = true)
-	if !testing.expect_value(t, surf_err, render.Error.None) {return}
-	defer render.surface_destroy(surface)
-	testing.expect(t, render.surface_transparent(surface))
-	testing.expect_value(t, render.surface_resize(device, surface, 180, 110, slack = true), render.Error.None)
-	testing.expect_value(t, render.surface_resize(device, surface, 170, 105, slack = true), render.Error.None)
-	testing.expect_value(t, render.surface_settle(device, surface), render.Error.None)
-	list := render.draw_list_init()
-	defer render.draw_list_destroy(&list)
-	testing.expect_value(t, render.push_layer(&list, {0, 0, 170, 105}), render.Error.None)
-	testing.expect_value(
-		t,
-		render.push_rect(&list, {rect = {10, 10, 40, 20}, color = {1, 1, 1, 0.5}}),
-		render.Error.None,
-	)
-	testing.expect_value(t, render.frame_render(device, surface, &list, {}), render.Error.None)
+	mon, mon_err := p.window_monitor_rect(&platform, window)
+	testing.expect_value(t, mon_err, p.Error.None)
+	testing.expect(t, mon.right > mon.left && mon.bottom > mon.top)
+
+	client, cli_err := p.window_client_screen_rect(&platform, window)
+	testing.expect_value(t, cli_err, p.Error.None)
+	testing.expect_value(t, client.right - client.left, i32(320))
+	testing.expect_value(t, client.bottom - client.top, i32(200))
+
+	wp, wp_err := p.window_wallpaper(&platform, window, max_edge = 512)
+	defer p.wallpaper_destroy(&wp)
+	testing.expect_value(t, wp_err, p.Error.None)
+	testing.expect(t, wp.bounds.right > wp.bounds.left && wp.bounds.bottom > wp.bounds.top)
+	if len(wp.pixels) > 0 {
+		testing.expect(t, wp.width > 0 && wp.height > 0)
+		testing.expect(t, wp.width <= 512 && wp.height <= 512)
+		testing.expect_value(t, len(wp.pixels), int(wp.width) * int(wp.height) * 4)
+	}
+
+	_, invalid := p.window_wallpaper(&platform, 9999)
+	testing.expect_value(t, invalid, p.Error.Invalid_Window)
 }

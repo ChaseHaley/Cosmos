@@ -55,8 +55,6 @@ when !HEADLESS {
 		has_previous_move:                bool,
 		tabbed_title_bar:                 bool,
 		title_height, title_controls_end: i32,
-		backdrop:                         Window_Backdrop,
-		backdrop_applied:                 bool,
 		screen:                           Maybe(Screen_Full),
 		drop_target:                      Drop_Target,
 		// True while keyboard focus lives in an embedded child window (e.g. WebView2).
@@ -666,29 +664,11 @@ when !HEADLESS {
 		}
 		// A process running at a higher integrity level than Explorer is not sent its drops (UIPI).
 		drop_target_register(p, window)
-		if desc.dark {
-			if hr := frame_dark_set(window.hwnd, true); hr < 0 {
-				log.warnf("DwmSetWindowAttribute(dark) failed: HRESULT %x; the frame stays light", u32(hr))
+		if window.tabbed_title_bar {
+			margins := w.MARGINS {
+				cyTopHeight = i32(TITLE_BAR_HEIGHT * dpi / 96),
 			}
-		}
-		if desc.backdrop != .None {
-			hr := frame_backdrop_set(window.hwnd, desc.backdrop)
-			if hr >= 0 {
-				window.backdrop = desc.backdrop
-				window.backdrop_applied = true
-			} else if u32(hr) == w.E_INVALIDARG {
-				log.warnf(
-					"DwmSetWindowAttribute(backdrop) failed: HRESULT %x; staying opaque",
-					u32(hr),
-				)
-				window.backdrop = desc.backdrop
-			} else {
-				log.errorf("DwmSetWindowAttribute(backdrop) failed: HRESULT %x", u32(hr))
-				p.error = .Os
-			}
-		}
-		if window.tabbed_title_bar || window.backdrop_applied {
-			if hr := frame_margins_apply(window); hr < 0 {
+			if hr := w.DwmExtendFrameIntoClientArea(window.hwnd, &margins); hr < 0 {
 				log.errorf("DwmExtendFrameIntoClientArea failed: HRESULT %x", u32(hr))
 				p.error = .Os
 			}
@@ -709,8 +689,10 @@ when !HEADLESS {
 				),
 				"SetWindowPos(title bar)",
 			)
-			if window.backdrop_applied {
-				_ = w.InvalidateRect(window.hwnd, nil, true)
+		}
+		if desc.dark {
+			if hr := frame_dark_set(window.hwnd, true); hr < 0 {
+				log.warnf("DwmSetWindowAttribute(dark) failed: HRESULT %x; the frame stays light", u32(hr))
 			}
 		}
 		width, height, size_error := window_client_size(p, window.id)
@@ -1357,25 +1339,8 @@ when !HEADLESS {
 			enqueue(p, Close_Request_Event{window.id})
 			return 0
 		case w.WM_ERASEBKGND:
-			// DWM treats GDI pixels of 0x00000000 (BLACK_BRUSH) as transparent glass when a system
-			// backdrop is active; leaving the default white redirection bitmap hides Mica/Acrylic.
-			if window.backdrop_applied {
-				rc: w.RECT
-				if w.GetClientRect(hwnd, &rc) {
-					_ = w.FillRect(w.HDC(wp), &rc, w.HBRUSH(w.GetStockObject(w.BLACK_BRUSH)))
-				}
-			}
 			return 1
 		case w.WM_PAINT:
-			if window.backdrop_applied {
-				ps: w.PAINTSTRUCT
-				hdc := w.BeginPaint(hwnd, &ps)
-				if hdc != nil {
-					_ = w.FillRect(hdc, &ps.rcPaint, w.HBRUSH(w.GetStockObject(w.BLACK_BRUSH)))
-					w.EndPaint(hwnd, &ps)
-				}
-				return 0
-			}
 			record_os(p, w.ValidateRect(hwnd, nil), "ValidateRect")
 			return 0
 		case w.WM_GETOBJECT:
@@ -1407,6 +1372,7 @@ when !HEADLESS {
 			if window.id != 0 {
 				enqueue(p, Window_Moved_Event{window.id})
 			}
+			if window.size_moving {modal_tick(p)}
 			return 0
 		case WEBVIEW_MESSAGE:
 			enqueue(p, Webview_Event{})
@@ -1429,16 +1395,15 @@ when !HEADLESS {
 					},
 				)
 			}
-			if window.backdrop_applied {
-				_ = w.InvalidateRect(hwnd, nil, true)
-				_ = w.UpdateWindow(hwnd)
-			}
 			if window.size_moving {modal_tick(p)}
 			return 0
 		case w.WM_SETTINGCHANGE:
 			enqueue(p, Settings_Event{})
 			// Every top-level window hears the broadcast; only the host checks it, so a change is one event.
-			if hwnd == p.host.hwnd && appearance_setting(wp, lp) {appearance_refresh(p)}
+			if hwnd == p.host.hwnd {
+				if appearance_setting(wp, lp) {appearance_refresh(p)}
+				if wp == 0x0014 {enqueue(p, Wallpaper_Event{})}
+			}
 			return w.DefWindowProcW(hwnd, message, wp, lp)
 		case w.WM_DPICHANGED:
 			r := (^w.RECT)(uintptr(lp))

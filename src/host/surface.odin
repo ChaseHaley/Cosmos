@@ -21,18 +21,16 @@ surface_get :: proc(s: Surface) -> ^render.Surface {
 	return surface
 }
 
-// Makes the surface for the native window `native`, `width` by `height` pixels. With `transparent`,
-// the swap chain composites premultiplied alpha through DirectComposition so a system backdrop shows
-// through pixels with alpha less than one. A failure other than device loss leaves it Failed, logged once.
+// Makes the surface for the native window `native`, `width` by `height` pixels. A failure other than device
+// loss leaves it Failed, logged once.
 @(require_results)
 surface_make :: proc(
 	s: ^Surface,
 	device: ^render.Device,
 	native: rawptr,
 	width, height: i32,
-	transparent := false,
 ) -> render.Error {
-	surface, err := render.surface_create(device, native, max(width, 1), max(height, 1), transparent)
+	surface, err := render.surface_create(device, native, max(width, 1), max(height, 1))
 	#partial switch err {
 	case .None:
 		s^ = surface

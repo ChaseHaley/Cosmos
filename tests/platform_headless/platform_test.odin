@@ -154,25 +154,34 @@ window_frames_are_dark_or_light_per_window :: proc(t: ^testing.T) {
 	missing := platform.window_set_dark(&p, input.Window_Id(9999), true)
 	testing.expect_value(t, missing, platform.Error.Invalid_Window)
 
-	mica, mica_err := platform.window_create(&p, {
-		hidden   = true,
-		width    = 160,
-		height   = 100,
-		backdrop = .Mica_Alt,
+	px := [?]u8{10, 20, 30, 255, 40, 50, 60, 255}
+	platform.set_wallpaper(&p, {
+		pixels     = px[:],
+		width      = 2,
+		height     = 1,
+		position   = .Fill,
+		path       = `C:\wallpaper.jpg`,
+		background = {12, 34, 56},
 	})
-	testing.expect_value(t, mica_err, platform.Error.None)
-	testing.expect_value(t, platform.window_backdrop(&p, mica), platform.Window_Backdrop.Mica_Alt)
-	testing.expect_value(t, platform.window_backdrop(&p, light), platform.Window_Backdrop.None)
-	applied, set_err := platform.window_set_backdrop(&p, light, .Mica)
-	testing.expect_value(t, set_err, platform.Error.None)
-	testing.expect(t, applied)
-	testing.expect_value(t, platform.window_backdrop(&p, light), platform.Window_Backdrop.Mica)
-	applied, set_err = platform.window_set_backdrop(&p, mica, .None)
-	testing.expect_value(t, set_err, platform.Error.None)
-	testing.expect(t, !applied)
-	testing.expect_value(t, platform.window_backdrop(&p, mica), platform.Window_Backdrop.None)
-	_, missing_backdrop := platform.window_set_backdrop(&p, input.Window_Id(9999), .Acrylic)
-	testing.expect_value(t, missing_backdrop, platform.Error.Invalid_Window)
+	saw_wallpaper_event := false
+	for e in drain(&p) {
+		if _, ok := e.(platform.Wallpaper_Event); ok {saw_wallpaper_event = true}
+	}
+	testing.expect(t, saw_wallpaper_event)
+	wp, wp_err := platform.window_wallpaper(&p, light)
+	defer platform.wallpaper_destroy(&wp)
+	testing.expect_value(t, wp_err, platform.Error.None)
+	testing.expect_value(t, wp.width, i32(2))
+	testing.expect_value(t, wp.height, i32(1))
+	testing.expect_value(t, wp.path, `C:\wallpaper.jpg`)
+	testing.expect_value(t, len(wp.pixels), 8)
+	mon, mon_err := platform.window_monitor_rect(&p, light)
+	testing.expect_value(t, mon_err, platform.Error.None)
+	testing.expect_value(t, mon, platform.Screen_Rect{0, 0, 1920, 1080})
+	cli, cli_err := platform.window_client_screen_rect(&p, light)
+	testing.expect_value(t, cli_err, platform.Error.None)
+	testing.expect_value(t, cli.right - cli.left, i32(200))
+	testing.expect_value(t, cli.bottom - cli.top, i32(100))
 }
 
 // The in-memory clipboard round-trips text with CRLF line breaks, as the Windows one stores them,

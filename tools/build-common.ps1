@@ -64,6 +64,8 @@ function Build-CosmosNative([string] $Root) {
     Build-NativeLibrary $Root 'webview' 'native/windows_webview.cpp' "/std:c++20 /EHsc /MT /O2 /W4 /WX /I`"$webviewInclude`""
     # The UI Automation provider is COM written against UIAutomationCore.h, as Microsoft documents it.
     Build-NativeLibrary $Root 'uia' 'native/windows_uia.cpp' '/std:c++20 /EHsc /MT /O2 /W4 /WX'
+    # IDesktopWallpaper and WIC decode the user's desktop wallpaper for GPU wallpaper glass backdrops.
+    Build-NativeLibrary $Root 'wallpaper' 'native/windows_wallpaper.cpp' '/std:c++20 /EHsc /MT /O2 /W4 /WX'
 }
 
 # Builds the stylecheck tool beside this file into $Output with $Flags.

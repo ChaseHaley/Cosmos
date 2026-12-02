@@ -23,24 +23,13 @@ Error :: enum {
 	// A service failed to start earlier and is not tried again.
 	Unavailable,
 }
-// System-drawn translucent material behind a window's client area (Windows 11 DWM).
-// Showing it requires a transparent surface (`render.surface_create(..., transparent = true)`)
-// and pixels with alpha less than one.
-Window_Backdrop :: enum u8 {
-	None,
-	Mica,
-	Mica_Alt,
-	Acrylic,
-}
 // `dark` asks for the immersive dark frame; Windows that cannot draw one keeps the light frame.
-// `backdrop` asks Windows 11 for a system backdrop behind the window; older Windows ignores it.
 Window_Desc :: struct {
 	title:            string,
 	width, height:    i32,
 	hidden, inactive: bool,
 	tabbed_title_bar: bool,
 	dark:             bool,
-	backdrop:         Window_Backdrop,
 }
 // The system's appearance: whether apps should be dark, whether high contrast is on, and the accent
 // colour as RGB, none when Windows records none.
@@ -155,10 +144,43 @@ Files_Drop_Event :: struct {
 }
 Activate_Request_Event :: struct {}
 Settings_Event :: struct {}
+// A screen rectangle in virtual-desktop pixels; right and bottom are exclusive.
+Screen_Rect :: struct {
+	left, top, right, bottom: i32,
+}
+// How Windows places a desktop wallpaper image on a monitor (matches DESKTOP_WALLPAPER_POSITION).
+Wallpaper_Position :: enum u8 {
+	Center  = 0,
+	Tile    = 1,
+	Stretch = 2,
+	Fit     = 3,
+	Fill    = 4,
+	Span    = 5,
+}
+// The desktop wallpaper behind a window's monitor: decoded premultiplied RGBA pixels (empty when the
+// desktop uses only a solid color), its dimensions, the placement bounds in virtual-desktop pixels,
+// Windows' placement mode, and the solid desktop background RGB color.
+Wallpaper :: struct {
+	pixels:     []u8,
+	width:      i32,
+	height:     i32,
+	bounds:     Screen_Rect,
+	path:       string,
+	position:   Wallpaper_Position,
+	background: [3]u8,
+}
+// Frees the pixel buffer and path owned by `wallpaper`.
+wallpaper_destroy :: proc(wallpaper: ^Wallpaper, allocator := context.allocator) {
+	delete(wallpaper.pixels, allocator)
+	delete(wallpaper.path, allocator)
+	wallpaper^ = {}
+}
 // The system's appearance changed; one event per change, whatever number of windows the app has.
 Appearance_Event :: struct {
 	appearance: Appearance,
 }
+// The user's desktop wallpaper changed (WM_SETTINGCHANGE SPI_SETDESKWALLPAPER).
+Wallpaper_Event :: struct {}
 Wake_Event :: struct {}
 Webview_Event :: struct {}
 Window_Moved_Event :: struct {
@@ -245,6 +267,7 @@ Event :: union {
 	Activate_Request_Event,
 	Settings_Event,
 	Appearance_Event,
+	Wallpaper_Event,
 	Files_Drag_Event,
 	Files_Drop_Event,
 	Wake_Event,

@@ -57,7 +57,6 @@ when HEADLESS {
 		title_height, title_controls_end: i32,
 		frame_color, frame_text:          [3]u8,
 		dark:                             bool,
-		backdrop:                         Window_Backdrop,
 		progress:                         Progress_State,
 		progress_percent:                 int,
 		// The accessibility tree window_access_set last stored; its strings live in access_text.
@@ -117,6 +116,8 @@ when HEADLESS {
 		next_thumbnail:   u32,
 		// What system_appearance reports; set_system_appearance changes it.
 		appearance:       Appearance,
+		// What window_wallpaper reports; set_wallpaper changes it.
+		wallpaper:        Wallpaper,
 	}
 
 	// The two platform services that take no Platform read these.
@@ -181,6 +182,7 @@ when HEADLESS {
 			delete(q.text, p.allocator)
 		}
 		delete(p.clipboard, p.allocator)
+		wallpaper_destroy(&p.wallpaper, p.allocator)
 		for answer in p.file_picks {paths_free(answer, p.allocator)}
 		delete(p.file_picks)
 		record_clear(p)
@@ -241,6 +243,86 @@ when HEADLESS {
 		if appearance == p.appearance {return}
 		p.appearance = appearance
 		enqueue(p, Appearance_Event{appearance})
+	}
+
+	// Replaces the simulated desktop wallpaper, reporting Wallpaper_Event as Windows does.
+	set_wallpaper :: proc(p: ^Platform, w_in: Wallpaper) {
+		wallpaper_destroy(&p.wallpaper, p.allocator)
+		copied := Wallpaper {
+			width      = w_in.width,
+			height     = w_in.height,
+			bounds     = w_in.bounds,
+			position   = w_in.position,
+			background = w_in.background,
+		}
+		if len(w_in.pixels) > 0 {
+			pixels := make([]u8, len(w_in.pixels), p.allocator)
+			copy(pixels, w_in.pixels)
+			copied.pixels = pixels
+		}
+		if w_in.path != "" {
+			copied.path = strings.clone(w_in.path, p.allocator)
+		}
+		p.wallpaper = copied
+		enqueue(p, Wallpaper_Event{})
+	}
+
+	@(require_results)
+	window_monitor_rect :: proc(p: ^Platform, id: input.Window_Id) -> (Screen_Rect, Error) {
+		window := find_window(p, id)
+		if window == nil {return {}, .Invalid_Window}
+		r := display_at(p, window.rect).rect
+		return {r.left, r.top, r.right, r.bottom}, .None
+	}
+
+	@(require_results)
+	window_client_screen_rect :: proc(p: ^Platform, id: input.Window_Id) -> (Screen_Rect, Error) {
+		window := find_window(p, id)
+		if window == nil {return {}, .Invalid_Window}
+		r := window.rect
+		return {r.left, r.top, r.right, r.bottom}, .None
+	}
+
+	@(require_results)
+	window_wallpaper :: proc(
+		p: ^Platform,
+		id: input.Window_Id,
+		max_edge: i32 = 2560,
+		allocator := context.allocator,
+	) -> (
+		Wallpaper,
+		Error,
+	) {
+		_ = max_edge
+		window := find_window(p, id)
+		if window == nil {return {}, .Invalid_Window}
+		mon := display_at(p, window.rect).rect
+		bounds := p.wallpaper.bounds
+		if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+			bounds = {mon.left, mon.top, mon.right, mon.bottom}
+		}
+		out := Wallpaper {
+			width      = p.wallpaper.width,
+			height     = p.wallpaper.height,
+			bounds     = bounds,
+			position   = p.wallpaper.position,
+			background = p.wallpaper.background,
+		}
+		if len(p.wallpaper.pixels) > 0 {
+			pixels, err := make([]u8, len(p.wallpaper.pixels), allocator)
+			if err != nil {return {}, .Out_Of_Memory}
+			copy(pixels, p.wallpaper.pixels)
+			out.pixels = pixels
+		}
+		if p.wallpaper.path != "" {
+			path, err := strings.clone(p.wallpaper.path, allocator)
+			if err != nil {
+				delete(out.pixels, allocator)
+				return {}, .Out_Of_Memory
+			}
+			out.path = path
+		}
+		return out, .None
 	}
 
 	@(private)
@@ -484,7 +566,6 @@ when HEADLESS {
 		left, top := p.displays[0].rect.left + step, p.displays[0].rect.top + step
 		window.rect = {left, top, left + desc.width, top + desc.height}
 		window.dark = desc.dark
-		window.backdrop = desc.backdrop
 		if _, err := append(&p.windows, window); err != nil {
 			window_free(p, window)
 			return 0, .Out_Of_Memory
@@ -751,27 +832,6 @@ when HEADLESS {
 	window_dark :: proc(p: ^Platform, id: input.Window_Id) -> bool {
 		window := find_window(p, id)
 		return window != nil && window.dark
-	}
-
-	@(require_results)
-	window_set_backdrop :: proc(
-		p: ^Platform,
-		id: input.Window_Id,
-		backdrop: Window_Backdrop,
-	) -> (
-		applied: bool,
-		err: Error,
-	) {
-		window := find_window(p, id)
-		if window == nil {return false, .Invalid_Window}
-		window.backdrop = backdrop
-		return backdrop != .None, .None
-	}
-
-	// The window's requested backdrop, for tests to read; None for no such window.
-	window_backdrop :: proc(p: ^Platform, id: input.Window_Id) -> Window_Backdrop {
-		window := find_window(p, id)
-		return window != nil ? window.backdrop : .None
 	}
 
 	@(require_results)
