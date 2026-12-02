@@ -258,3 +258,29 @@ image_too_large_for_a_texture_is_settled_and_draws_nothing :: proc(t: ^testing.T
 	defer delete(out)
 	expect_pixel(t, out, 2, 1, 1, {0, 0, 0, 255})
 }
+
+@(test)
+image_fade_attenuates_premultiplied_image :: proc(t: ^testing.T) {
+	f, ok := fixture_create(t, 6, 2)
+	if !ok {return}
+	defer fixture_destroy(&f)
+	red := [4]u8{255, 0, 0, 255}
+	render.image_upload(f.device, 1, 1, 1, red[:])
+	layer(t, &f.list, {0, 0, 6, 2})
+	testing.expect_value(t, render.push_image(&f.list, {rect = {0, 0, 2, 2}, uv = {0, 0, 1, 1}, key = 1}), render.Error.None)
+	testing.expect_value(
+		t,
+		render.push_image(&f.list, {rect = {2, 0, 2, 2}, uv = {0, 0, 1, 1}, key = 1, fade = 0.5}),
+		render.Error.None,
+	)
+	testing.expect_value(
+		t,
+		render.push_image(&f.list, {rect = {4, 0, 2, 2}, uv = {0, 0, 1, 1}, key = 1, fade = 1}),
+		render.Error.None,
+	)
+	pixels := render_pixels(t, &f, {})
+	defer delete(pixels)
+	expect_pixel(t, pixels, 6, 1, 1, {0, 0, 255, 255}, 1)
+	expect_pixel(t, pixels, 6, 3, 1, {0, 0, 128, 128}, 1)
+	expect_pixel(t, pixels, 6, 5, 1, {0, 0, 0, 0})
+}

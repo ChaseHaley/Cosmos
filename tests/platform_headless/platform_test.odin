@@ -153,6 +153,26 @@ window_frames_are_dark_or_light_per_window :: proc(t: ^testing.T) {
 	testing.expect(t, !platform.window_dark(&p, dark) && platform.window_dark(&p, light))
 	missing := platform.window_set_dark(&p, input.Window_Id(9999), true)
 	testing.expect_value(t, missing, platform.Error.Invalid_Window)
+
+	mica, mica_err := platform.window_create(&p, {
+		hidden   = true,
+		width    = 160,
+		height   = 100,
+		backdrop = .Mica_Alt,
+	})
+	testing.expect_value(t, mica_err, platform.Error.None)
+	testing.expect_value(t, platform.window_backdrop(&p, mica), platform.Window_Backdrop.Mica_Alt)
+	testing.expect_value(t, platform.window_backdrop(&p, light), platform.Window_Backdrop.None)
+	applied, set_err := platform.window_set_backdrop(&p, light, .Mica)
+	testing.expect_value(t, set_err, platform.Error.None)
+	testing.expect(t, applied)
+	testing.expect_value(t, platform.window_backdrop(&p, light), platform.Window_Backdrop.Mica)
+	applied, set_err = platform.window_set_backdrop(&p, mica, .None)
+	testing.expect_value(t, set_err, platform.Error.None)
+	testing.expect(t, !applied)
+	testing.expect_value(t, platform.window_backdrop(&p, mica), platform.Window_Backdrop.None)
+	_, missing_backdrop := platform.window_set_backdrop(&p, input.Window_Id(9999), .Acrylic)
+	testing.expect_value(t, missing_backdrop, platform.Error.Invalid_Window)
 }
 
 // The in-memory clipboard round-trips text with CRLF line breaks, as the Windows one stores them,

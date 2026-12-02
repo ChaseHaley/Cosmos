@@ -57,6 +57,7 @@ Device :: struct {
 	image_frame:        u64,
 	image_epoch:        u64,
 	blend:              ^d3d.IBlendState,
+	blend_replace:      ^d3d.IBlendState,
 	rasterizer:         ^d3d.IRasterizerState,
 	constants:          ^d3d.IBuffer,
 	rects, glyphs:      Instance_Buffer,
@@ -96,7 +97,8 @@ Frame_Constants :: struct {
 	_:                       [3]f32,
 	round_clip:              Rect,
 	clip_radius:             f32,
-	_padding:                [3]f32,
+	image_alpha:             f32,
+	_padding:                [2]f32,
 	image_rect, image_uv:    Rect,
 	// Dust only: progress, seed, rise and grain; the ash colour; the first texel and the grid of grains.
 	dust:                    [4]f32,
@@ -474,6 +476,14 @@ device_create :: proc(
 	   err != .None {
 		return nil, err
 	}
+	replace: d3d.BLEND_DESC
+	replace.RenderTarget[0] = {
+		RenderTargetWriteMask = u8(d3d.COLOR_WRITE_ENABLE_ALL),
+	}
+	hr = d.native->CreateBlendState(&replace, &d.blend_replace)
+	if err = checked(d, hr, "CreateBlendState replace"); err != .None {
+		return nil, err
+	}
 	rasterizer := d3d.RASTERIZER_DESC {
 		FillMode      = .SOLID,
 		CullMode      = .NONE,
@@ -514,6 +524,7 @@ device_destroy :: proc(d: ^Device) {
 	release(d.constants)
 	release(d.rasterizer)
 	release(d.blend)
+	release(d.blend_replace)
 	release(d.rect_vs)
 	release(d.glyph_vs)
 	release(d.rect_ps)

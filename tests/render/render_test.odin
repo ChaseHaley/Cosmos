@@ -616,6 +616,23 @@ backdrop_saturate_strengthens_colours_under_its_clip_only :: proc(t: ^testing.T)
 	expect_pixel(t, pixels, 16, 12, 4, {51, 102, 204, 255}, 1)
 }
 
+// Blurring over a semi-transparent target replaces pixels rather than blending on top of them,
+// so alpha stays at the blurred value instead of double-compositing over a system backdrop.
+@(test)
+backdrop_blur_preserves_translucent_alpha :: proc(t: ^testing.T) {
+	f, ok := fixture_create(t, 32, 32)
+	if !ok {return}
+	defer fixture_destroy(&f)
+	layer(t, &f.list, {0, 0, 32, 32})
+	rect(t, &f.list, {rect = {0, 0, 32, 32}, color = {1, 1, 1, 0.5}})
+	testing.expect_value(t, render.push_backdrop_blur(&f.list, {4, 4, 24, 24}, 2, 8), render.Error.None)
+	pixels := render_pixels(t, &f, {})
+	defer delete(pixels)
+	// Interior stays half-opaque (128), not 192; corner outside the rounded clip also stays 128.
+	expect_pixel(t, pixels, 32, 16, 16, {128, 128, 128, 128}, 2)
+	expect_pixel(t, pixels, 32, 4, 4, {128, 128, 128, 128}, 2)
+}
+
 @(test)
 shadow_fill_draws_nothing_under_its_caster :: proc(t: ^testing.T) {
 	f, ok := fixture_create(t, 32, 32)

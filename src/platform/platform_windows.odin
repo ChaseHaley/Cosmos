@@ -55,6 +55,8 @@ when !HEADLESS {
 		has_previous_move:                bool,
 		tabbed_title_bar:                 bool,
 		title_height, title_controls_end: i32,
+		backdrop:                         Window_Backdrop,
+		backdrop_applied:                 bool,
 		screen:                           Maybe(Screen_Full),
 		drop_target:                      Drop_Target,
 		// True while keyboard focus lives in an embedded child window (e.g. WebView2).
@@ -664,11 +666,29 @@ when !HEADLESS {
 		}
 		// A process running at a higher integrity level than Explorer is not sent its drops (UIPI).
 		drop_target_register(p, window)
-		if window.tabbed_title_bar {
-			margins := w.MARGINS {
-				cyTopHeight = i32(TITLE_BAR_HEIGHT * dpi / 96),
+		if desc.dark {
+			if hr := frame_dark_set(window.hwnd, true); hr < 0 {
+				log.warnf("DwmSetWindowAttribute(dark) failed: HRESULT %x; the frame stays light", u32(hr))
 			}
-			if hr := w.DwmExtendFrameIntoClientArea(window.hwnd, &margins); hr < 0 {
+		}
+		if desc.backdrop != .None {
+			hr := frame_backdrop_set(window.hwnd, desc.backdrop)
+			if hr >= 0 {
+				window.backdrop = desc.backdrop
+				window.backdrop_applied = true
+			} else if u32(hr) == w.E_INVALIDARG {
+				log.warnf(
+					"DwmSetWindowAttribute(backdrop) failed: HRESULT %x; staying opaque",
+					u32(hr),
+				)
+				window.backdrop = desc.backdrop
+			} else {
+				log.errorf("DwmSetWindowAttribute(backdrop) failed: HRESULT %x", u32(hr))
+				p.error = .Os
+			}
+		}
+		if window.tabbed_title_bar || window.backdrop_applied {
+			if hr := frame_margins_apply(window); hr < 0 {
 				log.errorf("DwmExtendFrameIntoClientArea failed: HRESULT %x", u32(hr))
 				p.error = .Os
 			}
@@ -689,11 +709,6 @@ when !HEADLESS {
 				),
 				"SetWindowPos(title bar)",
 			)
-		}
-		if desc.dark {
-			if hr := frame_dark_set(window.hwnd, true); hr < 0 {
-				log.warnf("DwmSetWindowAttribute(dark) failed: HRESULT %x; the frame stays light", u32(hr))
-			}
 		}
 		width, height, size_error := window_client_size(p, window.id)
 		if size_error != .None {

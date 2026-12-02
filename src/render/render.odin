@@ -111,10 +111,12 @@ GLYPH_COLOR :: u32(1)
 GLYPH_FADE :: u32(2)
 
 // A textured quad. `key` names a texture from image_upload or image_render; `uv` is the part of it to
-// show, in 0..1. A nonzero dust.progress draws it as dust instead; see Dust.
+// show, in 0..1. `fade` runs from 0 (opaque) to 1 (invisible). A nonzero dust.progress draws it as dust
+// instead; see Dust.
 Image_Instance :: struct {
 	rect, uv: Rect,
 	key:      u64,
+	fade:     f32,
 	dust:     Dust,
 }
 

@@ -32,6 +32,96 @@ when !HEADLESS {
 	}
 
 	@(private)
+	DWMWA_SYSTEMBACKDROP_TYPE :: u32(38)
+	@(private)
+	DWMSBT_NONE :: i32(1)
+	@(private)
+	DWMSBT_MAINWINDOW :: i32(2)
+	@(private)
+	DWMSBT_TRANSIENTWINDOW :: i32(3)
+	@(private)
+	DWMSBT_TABBEDWINDOW :: i32(4)
+
+	// Asks Windows for a system-drawn translucent backdrop behind the window's client area.
+	// `applied` is true when a non-None backdrop was accepted by DWM; on Windows before 11 22H2
+	// (E_INVALIDARG), `applied` is false with no error so the app can fall back to opaque drawing.
+	@(require_results)
+	window_set_backdrop :: proc(
+		p: ^Platform,
+		id: input.Window_Id,
+		backdrop: Window_Backdrop,
+	) -> (
+		applied: bool,
+		err: Error,
+	) {
+		window := find_window(p, id)
+		if window == nil {return false, .Invalid_Window}
+		if window.backdrop == backdrop && (backdrop == .None || window.backdrop_applied) {
+			return window.backdrop_applied, .None
+		}
+		hr := frame_backdrop_set(window.hwnd, backdrop)
+		if u32(hr) == w.E_INVALIDARG {
+			if backdrop != .None {
+				log.warnf(
+					"DwmSetWindowAttribute(backdrop) failed: HRESULT %x; staying opaque",
+					u32(hr),
+				)
+			}
+			was_applied := window.backdrop_applied
+			window.backdrop, window.backdrop_applied = backdrop, false
+			if was_applied {
+				_ = frame_margins_apply(window)
+			}
+			return false, .None
+		}
+		if hr < 0 {
+			log.errorf("DwmSetWindowAttribute(backdrop) failed: HRESULT %x", u32(hr))
+			return window.backdrop_applied, .Os
+		}
+		window.backdrop = backdrop
+		window.backdrop_applied = backdrop != .None
+		if margins_hr := frame_margins_apply(window); margins_hr < 0 {
+			log.errorf("DwmExtendFrameIntoClientArea(backdrop) failed: HRESULT %x", u32(margins_hr))
+			return window.backdrop_applied, .Os
+		}
+		flags := u32(w.SWP_NOMOVE | w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_NOACTIVATE | w.SWP_FRAMECHANGED)
+		if !os_ok(w.SetWindowPos(window.hwnd, nil, 0, 0, 0, 0, flags), "SetWindowPos(backdrop)") {
+			return window.backdrop_applied, .Os
+		}
+		return window.backdrop_applied, .None
+	}
+
+	@(private)
+	frame_backdrop_set :: proc(hwnd: w.HWND, backdrop: Window_Backdrop) -> w.HRESULT {
+		value: i32
+		switch backdrop {
+		case .None:
+			value = DWMSBT_NONE
+		case .Mica:
+			value = DWMSBT_MAINWINDOW
+		case .Mica_Alt:
+			value = DWMSBT_TABBEDWINDOW
+		case .Acrylic:
+			value = DWMSBT_TRANSIENTWINDOW
+		}
+		return w.DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &value, size_of(value))
+	}
+
+	// Extends the DWM glass frame into the client area: the whole client when a system backdrop is
+	// active, the title bar band for tabbed windows, or none otherwise.
+	@(private)
+	frame_margins_apply :: proc(window: ^Window) -> w.HRESULT {
+		margins: w.MARGINS
+		if window.backdrop_applied {
+			margins = {-1, -1, -1, -1}
+		} else if window.tabbed_title_bar {
+			dpi := max(w.GetDpiForWindow(window.hwnd), 96)
+			margins.cyTopHeight = i32(TITLE_BAR_HEIGHT * dpi / 96)
+		}
+		return w.DwmExtendFrameIntoClientArea(window.hwnd, &margins)
+	}
+
+	@(private)
 	frame_dark_set :: proc(hwnd: w.HWND, dark: bool) -> w.HRESULT {
 		value := w.BOOL(dark)
 		return w.DwmSetWindowAttribute(

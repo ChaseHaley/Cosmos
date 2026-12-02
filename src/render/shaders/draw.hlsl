@@ -10,6 +10,8 @@ cbuffer Frame : register(b0) {
     float3 padding;
     float4 round_clip;
     float clip_radius;
+    float image_alpha;
+    float2 clip_padding;
     float4 image_rect;
     float4 image_uv;
     float4 dust;
@@ -44,6 +46,7 @@ StructuredBuffer<GlyphInstance> glyphs : register(t1);
 Texture2D<float> atlas : register(t2);
 Texture2D<float4> color_atlas : register(t3);
 Texture2D<float4> image_texture : register(t4);
+Texture2D<float4> blur_source : register(t5);
 SamplerState image_sampler : register(s0);
 
 struct Vertex {
@@ -206,7 +209,7 @@ Vertex image_vs(uint vertex : SV_VertexID) {
 
 // Images are premultiplied, so filtering between texels cannot darken a transparent edge.
 float4 image_ps(Vertex i) : SV_Target {
-    return image_texture.Sample(image_sampler, i.texel) * clip_coverage(i.position.xy);
+    return image_texture.Sample(image_sampler, i.texel) * (image_alpha * clip_coverage(i.position.xy));
 }
 
 float hash(float2 p) {
@@ -289,7 +292,11 @@ float4 blur_ps(Vertex i) : SV_Target {
     float4 color = sum / total;
     float luma = dot(color.rgb, float3(0.2126, 0.7152, 0.0722));
     color.rgb = clamp(lerp(luma.xxx, color.rgb, 1 + blur.w), 0, color.a);
-    return color * clip_coverage(i.position.xy);
+    if (clip_radius > 0) {
+        float4 orig = blur_source.SampleLevel(image_sampler, i.texel, 0);
+        return lerp(orig, color, clip_coverage(i.position.xy));
+    }
+    return color;
 }
 
 // DirectWrite grayscale correction, after microsoft/terminal src/renderer/atlas/dwrite.hlsl (MIT).

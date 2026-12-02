@@ -18,6 +18,10 @@ Surface :: struct {
 	texture:       ^d3d.ITexture2D,
 	target:        ^d3d.IRenderTargetView,
 	chain:         ^dxgi.ISwapChain2,
+	dcomp:         ^IDCompositionDevice,
+	dcomp_target:  ^IDCompositionTarget,
+	dcomp_visual:  ^IDCompositionVisual,
+	transparent:   bool,
 	waitable:      win.HANDLE,
 	window:        win.HWND,
 	width, height: i32,
@@ -27,6 +31,11 @@ Surface :: struct {
 	clock:         Frame_Clock,
 	// Frames rendered to an offscreen surface, which has no swap chain to count presents.
 	rendered:      u32,
+}
+
+// Whether the surface composites premultiplied alpha over a system backdrop through DirectComposition.
+surface_transparent :: proc(s: ^Surface) -> bool {
+	return s != nil && s.transparent
 }
 
 @(private)
@@ -60,6 +69,7 @@ surface_create :: proc(
 	d: ^Device,
 	native_window: rawptr,
 	width, height: i32,
+	transparent := false,
 ) -> (
 	^Surface,
 	Error,
@@ -78,7 +88,8 @@ surface_create :: proc(
 		surface_destroy(s)
 	}
 	if native_window != nil {
-		if err := swap_chain_create(d, s, win.HWND(native_window), width, height); err != .None {
+		err := swap_chain_create(d, s, win.HWND(native_window), width, height, transparent)
+		if err != .None {
 			return nil, err
 		}
 	}
@@ -90,34 +101,50 @@ surface_create :: proc(
 }
 
 @(private, require_results)
-swap_chain_create :: proc(d: ^Device, s: ^Surface, window: win.HWND, width, height: i32) -> Error {
+swap_chain_create :: proc(
+	d: ^Device,
+	s: ^Surface,
+	window: win.HWND,
+	width, height: i32,
+	transparent: bool,
+) -> Error {
 	desc := dxgi.SWAP_CHAIN_DESC1 {
-		Width = u32(width),
-		Height = u32(height),
-		Format = .B8G8R8A8_UNORM,
-		SampleDesc = {Count = 1},
+		Width       = u32(width),
+		Height      = u32(height),
+		Format      = .B8G8R8A8_UNORM,
+		SampleDesc  = {Count = 1},
 		BufferUsage = {.RENDER_TARGET_OUTPUT},
 		BufferCount = SWAP_CHAIN_BUFFERS,
-		Scaling = .NONE,
-		SwapEffect = .FLIP_DISCARD,
-		AlphaMode = .IGNORE,
-		Flags = {.FRAME_LATENCY_WAITABLE_OBJECT},
+		Scaling     = transparent ? .STRETCH : .NONE,
+		SwapEffect  = .FLIP_DISCARD,
+		AlphaMode   = transparent ? .PREMULTIPLIED : .IGNORE,
+		Flags       = {.FRAME_LATENCY_WAITABLE_OBJECT},
 	}
 	s.window = window
 	s.buffer_width, s.buffer_height = width, height
 	chain: ^dxgi.ISwapChain1
-	hr := d.factory->CreateSwapChainForHwnd(d.native, window, &desc, nil, nil, &chain)
-	if err := checked(d, hr, "CreateSwapChainForHwnd", .Surface_Failed); err != .None {
-		return err
+	hr: win.HRESULT
+	if transparent {
+		hr = d.factory->CreateSwapChainForComposition(d.native, &desc, nil, &chain)
+		if err := checked(d, hr, "CreateSwapChainForComposition", .Surface_Failed); err != .None {
+			return err
+		}
+	} else {
+		hr = d.factory->CreateSwapChainForHwnd(d.native, window, &desc, nil, nil, &chain)
+		if err := checked(d, hr, "CreateSwapChainForHwnd", .Surface_Failed); err != .None {
+			return err
+		}
 	}
 	defer release(chain)
 	hr = chain->QueryInterface(dxgi.ISwapChain2_UUID, (^rawptr)(&s.chain))
 	if err := checked(d, hr, "QueryInterface IDXGISwapChain2", .Surface_Failed); err != .None {
 		return err
 	}
-	hr = d.factory->MakeWindowAssociation(window, {.NO_ALT_ENTER})
-	if err := checked(d, hr, "MakeWindowAssociation", .Surface_Failed); err != .None {
-		return err
+	if !transparent {
+		hr = d.factory->MakeWindowAssociation(window, {.NO_ALT_ENTER})
+		if err := checked(d, hr, "MakeWindowAssociation", .Surface_Failed); err != .None {
+			return err
+		}
 	}
 	hr = s.chain->SetMaximumFrameLatency(1)
 	if err := checked(d, hr, "SetMaximumFrameLatency", .Surface_Failed); err != .None {
@@ -128,7 +155,59 @@ swap_chain_create :: proc(d: ^Device, s: ^Surface, window: win.HWND, width, heig
 		log.errorf("GetFrameLatencyWaitableObject failed: %d", win.GetLastError())
 		return .Surface_Failed
 	}
+	if transparent {
+		if err := dcomp_attach(d, s, window, width, height); err != .None {
+			return err
+		}
+		s.transparent = true
+	}
 	return .None
+}
+
+// Attaches the composition swap chain to the window's bottom DirectComposition target (`topmost = false`),
+// sitting above the DWM system backdrop and below any topmost visual tree such as WebView2.
+@(private, require_results)
+dcomp_attach :: proc(d: ^Device, s: ^Surface, window: win.HWND, width, height: i32) -> Error {
+	dxgi_device: ^dxgi.IDevice
+	hr := d.native->QueryInterface(dxgi.IDevice_UUID, (^rawptr)(&dxgi_device))
+	if err := checked(d, hr, "QueryInterface IDXGIDevice dcomp", .Surface_Failed); err != .None {
+		return err
+	}
+	defer release(dxgi_device)
+	hr = DCompositionCreateDevice(dxgi_device, &IDCompositionDevice_UUID, (^rawptr)(&s.dcomp))
+	if err := checked(d, hr, "DCompositionCreateDevice", .Surface_Failed); err != .None {
+		return err
+	}
+	hr = s.dcomp->CreateTargetForHwnd(window, false, &s.dcomp_target)
+	if err := checked(d, hr, "CreateTargetForHwnd", .Surface_Failed); err != .None {
+		return err
+	}
+	hr = s.dcomp->CreateVisual(&s.dcomp_visual)
+	if err := checked(d, hr, "CreateVisual", .Surface_Failed); err != .None {
+		return err
+	}
+	hr = s.dcomp_visual->SetContent((^win.IUnknown)(s.chain))
+	if err := checked(d, hr, "IDCompositionVisual::SetContent", .Surface_Failed); err != .None {
+		return err
+	}
+	clip := D2D_Rect_F{0, 0, f32(width), f32(height)}
+	hr = s.dcomp_visual->SetClip_Rect(&clip)
+	if err := checked(d, hr, "IDCompositionVisual::SetClip", .Surface_Failed); err != .None {
+		return err
+	}
+	hr = s.dcomp_target->SetRoot(s.dcomp_visual)
+	if err := checked(d, hr, "IDCompositionTarget::SetRoot", .Surface_Failed); err != .None {
+		return err
+	}
+	return checked(d, s.dcomp->Commit(), "IDCompositionDevice::Commit", .Surface_Failed)
+}
+
+@(private)
+dcomp_clip :: proc(s: ^Surface, width, height: i32) {
+	if s.dcomp == nil || s.dcomp_visual == nil {return}
+	clip := D2D_Rect_F{0, 0, f32(width), f32(height)}
+	_ = s.dcomp_visual->SetClip_Rect(&clip)
+	_ = s.dcomp->Commit()
 }
 
 @(private, require_results)
@@ -183,6 +262,7 @@ surface_resize :: proc(d: ^Device, s: ^Surface, width, height: i32, slack := fal
 	}
 	if s.chain != nil && (slack || exact) && width <= s.buffer_width && height <= s.buffer_height {
 		s.width, s.height = width, height
+		dcomp_clip(s, width, height)
 		return .None
 	}
 	release(s.target)
@@ -207,6 +287,7 @@ surface_resize :: proc(d: ^Device, s: ^Surface, width, height: i32, slack := fal
 			return err
 		}
 		s.buffer_width, s.buffer_height = buffer_width, buffer_height
+		dcomp_clip(s, width, height)
 	}
 	return surface_target_create(s, width, height)
 }
@@ -232,6 +313,12 @@ surface_destroy :: proc(s: ^Surface) {
 	if s.owner.ctx != nil {
 		s.owner.ctx->ClearState()
 	}
+	if s.dcomp_visual != nil {_ = s.dcomp_visual->SetContent(nil)}
+	if s.dcomp_target != nil {_ = s.dcomp_target->SetRoot(nil)}
+	if s.dcomp != nil {_ = s.dcomp->Commit()}
+	release(s.dcomp_visual)
+	release(s.dcomp_target)
+	release(s.dcomp)
 	release(s.target)
 	release(s.texture)
 	if s.waitable != nil && !win.CloseHandle(s.waitable) {

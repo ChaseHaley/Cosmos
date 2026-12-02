@@ -122,6 +122,7 @@ backdrop_blur :: proc(
 	k.image_uv = {0, 0, f32(region_width) / size.x, f32(region_height) / size.y}
 	k.blur = {1 / size.x, 0, sigma, 0}
 	if err := constants_write(d, &k); err != .None {return err}
+	c->OMSetBlendState(d.blend_replace, nil, max(u32))
 	pass := b.pass_target
 	c->OMSetRenderTargets(1, &pass, nil)
 	transparent := Color{}
@@ -138,10 +139,12 @@ backdrop_blur :: proc(
 	c->PSSetShader(d.blur_ps, nil, 0)
 	c->PSSetShaderResources(4, 1, &b.source_view)
 	c->DrawInstanced(6, 1, 0, 0)
-	unbound: ^d3d.IShaderResourceView
-	c->PSSetShaderResources(4, 1, &unbound)
+	unbound := [2]^d3d.IShaderResourceView{}
+	c->PSSetShaderResources(4, len(unbound), &unbound[0])
 
-	// Down, from the pass texture into the target, inside the clip.
+	// Down, from the pass texture into the target, inside the clip. Replacing rather than blending
+	// keeps semi-transparent targets (such as a surface over a system backdrop) from double-compositing
+	// their alpha; rounded clips interpolate against the unblurred copy in blur_source (t5).
 	target := target
 	c->OMSetRenderTargets(1, &target, nil)
 	viewport = {
@@ -163,9 +166,14 @@ backdrop_blur :: proc(
 		clip_height / size.y,
 	}
 	k.blur = {0, 1 / size.y, sigma, layer.saturate}
-	if err := constants_write(d, &k); err != .None {return err}
-	c->PSSetShaderResources(4, 1, &b.pass_view)
+	if err := constants_write(d, &k); err != .None {
+		c->OMSetBlendState(d.blend, nil, max(u32))
+		return err
+	}
+	pass_views := [2]^d3d.IShaderResourceView{b.pass_view, b.source_view}
+	c->PSSetShaderResources(4, len(pass_views), &pass_views[0])
 	c->DrawInstanced(6, 1, 0, 0)
-	c->PSSetShaderResources(4, 1, &unbound)
+	c->PSSetShaderResources(4, len(unbound), &unbound[0])
+	c->OMSetBlendState(d.blend, nil, max(u32))
 	return .None
 }

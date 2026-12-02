@@ -241,8 +241,9 @@ list_draw_range :: proc(
 			entry, known := &d.images[instance.key]
 			if !known {continue}
 			entry.last_used = d.image_frame
-			if entry.view == nil || instance.dust.progress >= 1 {continue}
+			if entry.view == nil || instance.dust.progress >= 1 || instance.fade >= 1 {continue}
 			constants.image_rect, constants.image_uv = instance.rect, instance.uv
+			constants.image_alpha = 1 - clamp(instance.fade, 0, 1)
 			grains: u32
 			if instance.dust.progress > 0 {
 				// One instance per texel of the part shown; see dust_vs.

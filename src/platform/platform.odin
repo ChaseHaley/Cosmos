@@ -23,13 +23,24 @@ Error :: enum {
 	// A service failed to start earlier and is not tried again.
 	Unavailable,
 }
+// System-drawn translucent material behind a window's client area (Windows 11 DWM).
+// Showing it requires a transparent surface (`render.surface_create(..., transparent = true)`)
+// and pixels with alpha less than one.
+Window_Backdrop :: enum u8 {
+	None,
+	Mica,
+	Mica_Alt,
+	Acrylic,
+}
 // `dark` asks for the immersive dark frame; Windows that cannot draw one keeps the light frame.
+// `backdrop` asks Windows 11 for a system backdrop behind the window; older Windows ignores it.
 Window_Desc :: struct {
 	title:            string,
 	width, height:    i32,
 	hidden, inactive: bool,
 	tabbed_title_bar: bool,
 	dark:             bool,
+	backdrop:         Window_Backdrop,
 }
 // The system's appearance: whether apps should be dark, whether high contrast is on, and the accent
 // colour as RGB, none when Windows records none.

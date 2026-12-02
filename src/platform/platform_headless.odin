@@ -57,6 +57,7 @@ when HEADLESS {
 		title_height, title_controls_end: i32,
 		frame_color, frame_text:          [3]u8,
 		dark:                             bool,
+		backdrop:                         Window_Backdrop,
 		progress:                         Progress_State,
 		progress_percent:                 int,
 		// The accessibility tree window_access_set last stored; its strings live in access_text.
@@ -483,6 +484,7 @@ when HEADLESS {
 		left, top := p.displays[0].rect.left + step, p.displays[0].rect.top + step
 		window.rect = {left, top, left + desc.width, top + desc.height}
 		window.dark = desc.dark
+		window.backdrop = desc.backdrop
 		if _, err := append(&p.windows, window); err != nil {
 			window_free(p, window)
 			return 0, .Out_Of_Memory
@@ -749,6 +751,27 @@ when HEADLESS {
 	window_dark :: proc(p: ^Platform, id: input.Window_Id) -> bool {
 		window := find_window(p, id)
 		return window != nil && window.dark
+	}
+
+	@(require_results)
+	window_set_backdrop :: proc(
+		p: ^Platform,
+		id: input.Window_Id,
+		backdrop: Window_Backdrop,
+	) -> (
+		applied: bool,
+		err: Error,
+	) {
+		window := find_window(p, id)
+		if window == nil {return false, .Invalid_Window}
+		window.backdrop = backdrop
+		return backdrop != .None, .None
+	}
+
+	// The window's requested backdrop, for tests to read; None for no such window.
+	window_backdrop :: proc(p: ^Platform, id: input.Window_Id) -> Window_Backdrop {
+		window := find_window(p, id)
+		return window != nil ? window.backdrop : .None
 	}
 
 	@(require_results)
